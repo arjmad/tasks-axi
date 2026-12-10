@@ -268,6 +268,9 @@ Backends sit behind a narrow `Store` interface, so each one slots in without tou
 | URL                                  | `TASKS_AXI_FLEET_TASKS_URL`, else `[fleet-tasks] url` in `~/.tasks-axi/config.toml`, else `http://127.0.0.1:3109` |
 | Bearer token                         | `TASKS_AXI_FLEET_TASKS_TOKEN` (environment only, never config)                                                    |
 | Actor (`x-fleet-actor`)              | `TASKS_AXI_FLEET_TASKS_ACTOR`; the server's default for the token when unset                                      |
+| Session (`x-fleet-session`)          | `TASKS_AXI_FLEET_TASKS_SESSION`; not sent when unset                                                              |
+| Harness (`x-fleet-harness`)          | `TASKS_AXI_FLEET_TASKS_HARNESS`, else `tasks-axi`                                                                 |
+| Host (`x-fleet-host`)                | `TASKS_AXI_FLEET_TASKS_HOST`; the server's default when unset                                                     |
 | Claim generation for `done`/`reopen` | `TASKS_AXI_FLEET_TASKS_CLAIM`                                                                                     |
 | Request timeout                      | `TASKS_AXI_FLEET_TASKS_TIMEOUT_MS` (default 10000)                                                                |
 

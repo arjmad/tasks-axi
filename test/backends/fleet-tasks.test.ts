@@ -1434,6 +1434,9 @@ describe("fleet-tasks errors and wiring", () => {
         TASKS_AXI_FLEET_TASKS_URL: stub.url,
         TASKS_AXI_FLEET_TASKS_TOKEN: "tok",
         TASKS_AXI_FLEET_TASKS_ACTOR: "env-actor",
+        TASKS_AXI_FLEET_TASKS_SESSION: "claude:abc",
+        TASKS_AXI_FLEET_TASKS_HARNESS: "claude",
+        TASKS_AXI_FLEET_TASKS_HOST: "fafnir",
       },
     });
     expect(ctx.store.capabilities().backend).toBe("fleet-tasks");
@@ -1442,6 +1445,17 @@ describe("fleet-tasks errors and wiring", () => {
     ]);
     expect(stub.requests[0].headers.authorization).toBe("Bearer tok");
     expect(stub.requests[0].headers["x-fleet-actor"]).toBe("env-actor");
+    expect(stub.requests[0].headers["x-fleet-session"]).toBe("claude:abc");
+    expect(stub.requests[0].headers["x-fleet-harness"]).toBe("claude");
+    expect(stub.requests[0].headers["x-fleet-host"]).toBe("fafnir");
+  });
+
+  it("sends the tasks-axi harness and no session or host by default", async () => {
+    stub.row({ id: "work-1" });
+    await ctxFor().store.list({});
+    expect(stub.requests[0].headers["x-fleet-harness"]).toBe("tasks-axi");
+    expect(stub.requests[0].headers["x-fleet-session"]).toBeUndefined();
+    expect(stub.requests[0].headers["x-fleet-host"]).toBeUndefined();
   });
 
   it("still refuses an unknown backend", () => {

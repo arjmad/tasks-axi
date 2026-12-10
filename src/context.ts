@@ -3,7 +3,11 @@ import {
   FleetTasksStore,
 } from "./backends/fleet-tasks.js";
 import { MarkdownStore } from "./backends/markdown.js";
-import { type ConfigOverrides, type ResolvedConfig, resolveConfig } from "./config.js";
+import {
+  type ConfigOverrides,
+  type ResolvedConfig,
+  resolveConfig,
+} from "./config.js";
 import { AxiError } from "./errors.js";
 import type { Store } from "./store.js";
 import type { SuggestionGlobals } from "./suggestions.js";
@@ -47,11 +51,14 @@ function createStore(config: ResolvedConfig, env: NodeJS.ProcessEnv): Store {
       timeoutMs: config.fleetTasks.timeoutMs,
       ...optionalEnv("token", env.TASKS_AXI_FLEET_TASKS_TOKEN),
       ...optionalEnv("actor", env.TASKS_AXI_FLEET_TASKS_ACTOR),
+      ...optionalEnv("session", env.TASKS_AXI_FLEET_TASKS_SESSION),
+      ...optionalEnv("harness", env.TASKS_AXI_FLEET_TASKS_HARNESS),
+      ...optionalEnv("host", env.TASKS_AXI_FLEET_TASKS_HOST),
       ...optionalEnv("claim", env.TASKS_AXI_FLEET_TASKS_CLAIM),
     });
   }
   throw new AxiError(`Unsupported backend "${config.backend}"`, "UNSUPPORTED", [
-    'Use `--backend markdown` (the default) or `--backend fleet-tasks`',
+    "Use `--backend markdown` (the default) or `--backend fleet-tasks`",
   ]);
 }
 

@@ -69,6 +69,12 @@ export interface FleetTasksStoreOptions {
   token?: string;
   /** Sent as x-fleet-actor: who claims and closes (the server may override). */
   actor?: string;
+  /** Sent as x-fleet-session: the caller's session, recorded on its claims. */
+  session?: string;
+  /** Sent as x-fleet-harness (default `tasks-axi`): the agent harness. */
+  harness?: string;
+  /** Sent as x-fleet-host: the machine the caller runs on. */
+  host?: string;
   /**
    * The claim generation a previous `start` returned. `done` and `reopen`
    * of a claimed row need it; reads never return it.
@@ -484,6 +490,9 @@ export class FleetTasksStore implements Store {
   private readonly base: string;
   private readonly token?: string;
   private readonly actor?: string;
+  private readonly session?: string;
+  private readonly harness: string;
+  private readonly host?: string;
   private readonly claimGeneration?: string;
   private readonly timeoutMs: number;
   private readonly today: () => string;
@@ -510,6 +519,9 @@ export class FleetTasksStore implements Store {
     this.base = options.url.replace(/\/+$/, "");
     if (options.token) this.token = options.token;
     if (options.actor) this.actor = options.actor;
+    if (options.session) this.session = options.session;
+    this.harness = options.harness || "tasks-axi";
+    if (options.host) this.host = options.host;
     if (options.claim) this.claimGeneration = options.claim;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_FLEET_TASKS_TIMEOUT_MS;
     this.today = options.today ?? currentLocalDate;
@@ -546,10 +558,12 @@ export class FleetTasksStore implements Store {
   ): Promise<T> {
     const headers: Record<string, string> = {
       Accept: "application/json",
-      "x-fleet-harness": "tasks-axi",
+      "x-fleet-harness": this.harness,
     };
     if (this.token) headers.Authorization = `Bearer ${this.token}`;
     if (this.actor) headers["x-fleet-actor"] = this.actor;
+    if (this.session) headers["x-fleet-session"] = this.session;
+    if (this.host) headers["x-fleet-host"] = this.host;
     if (payload !== undefined) headers["Content-Type"] = "application/json";
 
     let res: Response;
