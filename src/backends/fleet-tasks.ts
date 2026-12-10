@@ -419,11 +419,16 @@ function optionsWithHold(
  * clears it on lane moves, and keeps it through an edit that does not name
  * it), so an edit never names it.
  */
-function withoutWakeLane(
-  options: Record<string, unknown> | null | undefined,
-): Record<string, unknown> | null {
-  if (!options || typeof options !== "object") return options ?? null;
-  const next = { ...options };
+function withoutWakeLane(options: unknown): unknown {
+  if (
+    !options ||
+    typeof options !== "object" ||
+    Array.isArray(options) ||
+    !("wake_lane" in options)
+  ) {
+    return options ?? null;
+  }
+  const next = { ...(options as Record<string, unknown>) };
   delete next.wake_lane;
   return Object.keys(next).length > 0 ? next : null;
 }
@@ -896,15 +901,10 @@ export class FleetTasksStore implements Store {
     }
     if (title !== row.title) edit.title = title;
 
-    let body = patch.body ?? row.body ?? "";
-    const added = (patch.addBodyLines ?? []).filter(
-      (line) => !body.split("\n").includes(line),
-    );
-    if (added.length > 0) {
-      body = body === "" ? added.join("\n") : `${body}\n${added.join("\n")}`;
-    }
-    if (body !== (row.body ?? "")) {
-      edit.body = body;
+    // addBodyLines comes only from a retried `done --note` on a closed row,
+    // which patchIsSatisfied or the closed-row refusal above has answered.
+    if (patch.body !== undefined && patch.body !== (row.body ?? "")) {
+      edit.body = patch.body;
       changed.add("body");
     }
     if (patch.repo !== undefined && patch.repo !== (row.repo ?? undefined)) {
@@ -926,10 +926,7 @@ export class FleetTasksStore implements Store {
           [`Editable: ${META_EDITS.join(", ")}`],
         );
       }
-      const sent =
-        key === "options_json"
-          ? withoutWakeLane(value as Record<string, unknown> | null)
-          : value;
+      const sent = key === "options_json" ? withoutWakeLane(value) : value;
       const stored =
         key === "options_json"
           ? withoutWakeLane(row.options_json)

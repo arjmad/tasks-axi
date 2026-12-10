@@ -1396,6 +1396,16 @@ describe("fleet-tasks edits and holds", () => {
     expect((await store.get("f-1"))?.hold?.kind).toBe("future");
   });
 
+  it("keeps an empty options_json distinct from null", async () => {
+    stub.role = "superuser";
+    stub.row({ id: "e-1", options_json: null });
+    await updateCommand(["e-1", "--meta", "options_json={}"], ctxFor());
+    const edits = stub.requests
+      .filter((r) => r.method === "POST" && r.url.endsWith("/edit"))
+      .map((r) => r.body);
+    expect(edits).toEqual([{ options_json: {} }]);
+  });
+
   it("sees no change in options_json whose keys come back reordered", async () => {
     stub.role = "superuser";
     stub.row({
