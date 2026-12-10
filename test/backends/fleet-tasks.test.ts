@@ -244,6 +244,12 @@ class StubFleetTasks {
       if (held && Date.parse(held.lease_expires_at) <= NOW) {
         this.claims.delete(row.id);
         if (row.lane === "active") row.lane = "ready";
+      } else if (held) {
+        return fail(
+          409,
+          "already_claimed",
+          `task ${row.id} is already claimed by ${held.claimed_by}`,
+        );
       }
       if (row.lane !== "ready") {
         return fail(
@@ -747,6 +753,30 @@ describe("fleet-tasks writes", () => {
     expect(stub.writes().map((w) => w.url)).toEqual([
       "/api/tasks/stale-1/claim",
     ]);
+  });
+
+  it("lets the server refuse a live lease another worker holds", async () => {
+    stub.row({ id: "theirs-1", lane: "active" });
+    stub.claims.set("theirs-1", {
+      task_id: "theirs-1",
+      claimed_by: "someone-else",
+      generation: "gen-theirs",
+      lease_expires_at: "2026-12-10T13:00:00.000Z",
+    });
+    await expect(startCommand(["theirs-1"], ctxFor())).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: expect.stringContaining("already claimed by someone-else"),
+    });
+
+    // This actor's own live lease is an idempotent `already`, with no write.
+    stub.row({ id: "mine-1", lane: "ready" });
+    await startCommand(["mine-1"], ctxFor());
+    const writes = stub.writes().length;
+    const again = JSON.parse(
+      await startCommand(["mine-1", "--json"], ctxFor()),
+    );
+    expect(again.already).toBe(true);
+    expect(stub.writes().length).toBe(writes);
   });
 
   it("refuses to start a row the server will not claim", async () => {

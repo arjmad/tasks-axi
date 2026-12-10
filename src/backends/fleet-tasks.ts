@@ -437,6 +437,7 @@ export class FleetTasksStore implements Store {
       deps: true,
       prune: false,
       remove: false,
+      claims: true,
       comments: false,
       fullTextSearch: false,
       realtimeSync: true,
@@ -695,7 +696,12 @@ export class FleetTasksStore implements Store {
     const current = await this.requireShow(id);
     const lane = current.task.lane;
     if (stateOf(lane, current.claim, this.now()) === to) {
-      return this.toTask(current);
+      // A live lease is only "already" ours when this actor holds it; any
+      // other holder is the server's call (409 already_claimed).
+      const ownLease =
+        to !== "in_flight" ||
+        (this.actor !== undefined && current.claim?.claimed_by === this.actor);
+      if (ownLease) return this.toTask(current);
     }
 
     if (to === "in_flight") {

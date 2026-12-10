@@ -287,7 +287,8 @@ The hold reason is `options_json.ask`, else `options_json.note`, else the lane.
 Every Fleet Tasks column the model has no field for (lane, domain, owner, due date, options, proof, claim) is in `meta`, which `--json` output carries.
 
 Writes use only the API's own routes: `add` creates the row (and its `--blocked-by` edges), `start` claims it, `done` closes it (`--pr` / `--report` become its proof, `--note` its reason), `reopen` releases a claim, and `block` adds an edge.
-`start --json` returns the claim's `generation` once in `meta.claim`; pass it back in `TASKS_AXI_FLEET_TASKS_CLAIM` to close or release that claim.
+`start` prints the claim's `generation` once, as `(claim <generation>)` and in `--json` `meta.claim`; pass it back in `TASKS_AXI_FLEET_TASKS_CLAIM` to close or release that claim.
+`start` on a row another worker holds a live lease on fails with `CONFLICT`; on this actor's own lease (`TASKS_AXI_FLEET_TASKS_ACTOR`) it is an idempotent `already`.
 The server decides the lane, so an operator's new row lands in `inbox` and reads as held.
 The API has no route to edit, delete or reopen a closed row, or to drop an edge, so `update`, `hold`, `unhold`, `unblock`, `rm`, `mv`, `prune`, `render`, `reopen` of a done row and public follow-ups fail with `UNSUPPORTED` before anything is written.
 

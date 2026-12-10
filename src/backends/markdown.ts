@@ -334,6 +334,7 @@ export class MarkdownStore implements Store {
       deps: true,
       prune: true,
       remove: true,
+      claims: false,
       comments: false,
       fullTextSearch: false,
       realtimeSync: false,

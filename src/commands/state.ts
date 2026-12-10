@@ -134,7 +134,10 @@ export async function startCommand(
   if (!current) throw notFound(id, { globals: context?.suggestionGlobals });
 
   const already = current.state === "in_flight";
-  const task = already ? current : await store.transition(id, "in_flight");
+  const task =
+    already && !store.capabilities().claims
+      ? current
+      : await store.transition(id, "in_flight");
   const all = await listAfterWrite(store, task);
   return renderMutation({
     json,
