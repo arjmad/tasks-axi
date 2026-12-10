@@ -1,0 +1,812 @@
+import { currentLocalDate } from "../derive.js";
+import { AxiError, unsupported } from "../errors.js";
+import type {
+  Dep,
+  DepType,
+  Hold,
+  HoldKind,
+  State,
+  Task,
+  TaskInput,
+  TaskLink,
+  TaskPatch,
+  TaskQuery,
+  TaskUpdateResult,
+  TransitionOpts,
+} from "../model.js";
+import { HOLD_KINDS } from "../model.js";
+import type { PublicFollowupMutation } from "../public-followup.js";
+import { PR_URL_EXPECTED } from "../pr-url.js";
+import type { Capabilities, Store } from "../store.js";
+import { deriveLinks } from "./markdown-grammar.js";
+
+/**
+ * The fleet-tasks backend: a remote Store over the Fleet Tasks HTTP API
+ * (a PostgreSQL-backed shared backlog with lanes, leases and typed deps).
+ *
+ * Fleet Tasks has eight lanes; tasks-axi has three states plus structured
+ * holds. Reads map each lane onto a state and, where the lane keeps the row
+ * out of dispatch, a hold, so `ready` / `held` derive the same answer Fleet
+ * Tasks would:
+ *
+ *   ready              -> queued
+ *   inbox              -> queued, held (external: awaiting triage)
+ *   captain            -> queued, held (captain)
+ *   scheduled          -> queued, held until wake_at (captain when owned by
+ *                         the captain, else options_json.hold_kind or future)
+ *   parked             -> queued, held (captain when owned by the captain,
+ *                         else options_json.hold_kind or parked)
+ *   active             -> in_flight (the lease rides in meta.claim); a lease
+ *                         already expired reads as queued, since the server
+ *                         lets anyone reclaim it and lists it as ready
+ *   done | dropped     -> done (meta.lane keeps which)
+ *
+ * The lane and the other Fleet Tasks columns ride in `meta`, verbatim.
+ *
+ * Writes use only the routes the API exposes: create, claim (start), done,
+ * release (in flight back to queued) and add-dependency. The API has no
+ * route to edit a row, delete one, drop an edge or reopen a closed row, so
+ * those verbs return a structured UNSUPPORTED error before any write.
+ */
+
+export const FLEET_TASKS_BACKEND = "fleet-tasks";
+export const DEFAULT_FLEET_TASKS_URL = "http://127.0.0.1:3109";
+export const DEFAULT_FLEET_TASKS_TIMEOUT_MS = 10_000;
+
+/** The API's per-request row cap on GET /api/tasks. */
+const LIST_CAP = 2000;
+
+export interface FleetTasksStoreOptions {
+  /** Base URL, e.g. http://127.0.0.1:3109 (no trailing /api). */
+  url: string;
+  /** Bearer token. Omit for a server that allows unauthenticated loopback. */
+  token?: string;
+  /** Sent as x-fleet-actor: who claims and closes (the server may override). */
+  actor?: string;
+  /**
+   * The claim generation a previous `start` returned. `done` and `reopen`
+   * of a claimed row need it; reads never return it.
+   */
+  claim?: string;
+  timeoutMs?: number;
+  /** Local YYYY-MM-DD for date-gated holds (tests pin it). */
+  today?: () => string;
+  /** Current time in ms, for claim lease expiry (tests pin it). */
+  now?: () => number;
+  /** Rows per list request; the server's maximum (tests lower it). */
+  listCap?: number;
+}
+
+/** A Fleet Tasks row as the API returns it (only the fields we read). */
+interface FtRow {
+  id: string;
+  title: string;
+  body?: string | null;
+  lane: string;
+  kind: string;
+  repo?: string | null;
+  priority?: string | null;
+  owner?: string | null;
+  options_json?: Record<string, unknown> | null;
+  proof_json?: Record<string, unknown> | null;
+  wake_at?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  closed_at?: string | null;
+  blocked_by?: string[];
+  claim?: FtClaim | null;
+  [key: string]: unknown;
+}
+
+interface FtClaim {
+  claimed_by: string;
+  generation?: string;
+  lease_expires_at?: string;
+  [key: string]: unknown;
+}
+
+interface FtDep {
+  task_id: string;
+  depends_on_id: string;
+  rel_type: string;
+}
+
+interface FtShow {
+  task: FtRow;
+  claim?: FtClaim | null;
+  deps?: FtDep[];
+}
+
+const CLOSED_LANES = new Set(["done", "dropped"]);
+const OPEN_LANES = [
+  "inbox",
+  "ready",
+  "active",
+  "captain",
+  "scheduled",
+  "parked",
+];
+
+/** Columns copied into `meta` when present (lane always is). */
+const META_COLUMNS = [
+  "lane",
+  "domain",
+  "owner",
+  "effort_class",
+  "legacy_id",
+  "created_by",
+  "dedupe_key",
+  "occurrence_count",
+  "brain_slug",
+  "brain_written_at",
+  "wake_at",
+  "due_at",
+  "expires_at",
+  "batch_tag",
+  "asked_person",
+  "asked_ref",
+  "options_json",
+  "proof_json",
+] as const;
+
+/** Create-time inputs a caller may pass through `meta`. */
+const META_INPUTS = [
+  "domain",
+  "owner",
+  "effort_class",
+  "dedupe_key",
+  "brain_slug",
+  "wake_at",
+  "due_at",
+  "expires_at",
+  "batch_tag",
+  "asked_person",
+  "asked_ref",
+  "options_json",
+] as const;
+
+const DEP_TO_REL: Record<DepType, string> = {
+  "blocked-by": "blocks",
+  parent: "parent",
+  "discovered-from": "discovered_from",
+};
+
+const REL_TO_DEP: Record<string, DepType> = {
+  blocks: "blocked-by",
+  parent: "parent",
+  discovered_from: "discovered-from",
+};
+
+const LANE_HOLD_FALLBACK: Record<string, string> = {
+  inbox: "in the Fleet Tasks inbox lane, awaiting triage",
+  captain: "captain call",
+  scheduled: "scheduled",
+  parked: "parked",
+};
+
+function isHoldKind(value: unknown): value is HoldKind {
+  return (
+    typeof value === "string" &&
+    (HOLD_KINDS as readonly string[]).includes(value)
+  );
+}
+
+/** The local calendar date of a server timestamp, as markdown dates are. */
+function dateOf(value: string | null | undefined): string | undefined {
+  if (!value) return undefined;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return value.slice(0, 10);
+  const month = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${d.getFullYear()}-${month}-${day}`;
+}
+
+function priorityOf(value: string | null | undefined): number | undefined {
+  const m = value?.match(/^p([0-3])$/);
+  return m ? Number(m[1]) : undefined;
+}
+
+function isCaptainRow(row: FtRow): boolean {
+  return (
+    row.lane === "captain" || row.kind === "captain" || row.owner === "arjun"
+  );
+}
+
+function holdOf(row: FtRow, today: string): Hold | undefined {
+  if (!(row.lane in LANE_HOLD_FALLBACK)) return undefined;
+  const opts = row.options_json ?? {};
+  const text = [opts.ask, opts.note].find(
+    (v): v is string => typeof v === "string" && v.trim() !== "",
+  );
+  const hold: Hold = { reason: text ?? LANE_HOLD_FALLBACK[row.lane] };
+  if (row.lane === "inbox") {
+    hold.kind = "external";
+  } else if (row.lane === "captain" || isCaptainRow(row)) {
+    hold.kind = "captain";
+  } else if (isHoldKind(opts.hold_kind)) {
+    hold.kind = opts.hold_kind;
+  } else {
+    hold.kind = row.lane === "scheduled" ? "future" : "parked";
+  }
+  // A hold-until date ends the hold on that day, but the lane holds the row
+  // until the server wakes it, so only a date still ahead is a true gate.
+  const wake = dateOf(row.wake_at);
+  if (row.lane === "scheduled" && wake && wake > today) hold.until = wake;
+  return hold;
+}
+
+function linksOf(row: FtRow): TaskLink[] {
+  const links = deriveLinks(row.title);
+  const seen = new Set(links.map((l) => l.url));
+  const add = (kind: TaskLink["kind"], url: unknown) => {
+    if (typeof url !== "string" || url === "" || seen.has(url)) return;
+    seen.add(url);
+    links.push({ kind, url });
+  };
+  add("pr", row.proof_json?.pr_url);
+  add("report", row.proof_json?.report_path);
+  return links;
+}
+
+function metaOf(
+  row: FtRow,
+  claim: FtClaim | null | undefined,
+): Record<string, unknown> {
+  const meta: Record<string, unknown> = {};
+  for (const key of META_COLUMNS) {
+    const value = row[key];
+    if (value !== null && value !== undefined) meta[key] = value;
+  }
+  if (claim) meta.claim = { ...claim };
+  return meta;
+}
+
+function stateOf(
+  lane: string,
+  claim?: FtClaim | null,
+  nowMs = Date.now(),
+): State {
+  if (lane === "active") {
+    const expires = claim?.lease_expires_at
+      ? Date.parse(claim.lease_expires_at)
+      : Number.NaN;
+    return expires <= nowMs ? "queued" : "in_flight";
+  }
+  if (CLOSED_LANES.has(lane)) return "done";
+  return "queued";
+}
+
+/** Map one Fleet Tasks row (with its claim and edges) onto a tasks-axi Task. */
+export function rowToTask(
+  row: FtRow,
+  extra: { claim?: FtClaim | null; deps?: FtDep[] } = {},
+  today: string = currentLocalDate(),
+  nowMs: number = Date.now(),
+): Task {
+  const claim = extra.claim !== undefined ? extra.claim : row.claim;
+  const task: Task = {
+    id: row.id,
+    title: row.title,
+    state: stateOf(row.lane, claim, nowMs),
+    links: linksOf(row),
+    deps: [],
+  };
+  if (row.kind) task.kind = row.kind;
+  if (row.repo) task.repo = row.repo;
+  if (row.body) task.body = row.body;
+  const priority = priorityOf(row.priority);
+  if (priority !== undefined) task.priority = priority;
+  const created = dateOf(row.created_at);
+  if (created) task.created = created;
+  const updated = dateOf(row.updated_at);
+  if (updated) task.updated = updated;
+  const closed = dateOf(row.closed_at);
+  if (closed) task.closed = closed;
+  const hold = holdOf(row, today);
+  if (hold) task.hold = hold;
+
+  if (extra.deps) {
+    for (const dep of extra.deps) {
+      if (dep.task_id !== row.id) continue;
+      const type = REL_TO_DEP[dep.rel_type];
+      if (type) task.deps.push({ type, id: dep.depends_on_id });
+    }
+  } else {
+    for (const id of row.blocked_by ?? []) {
+      task.deps.push({ type: "blocked-by", id });
+    }
+  }
+
+  task.meta = metaOf(row, claim);
+  return task;
+}
+
+/** Build the POST /api/tasks body for a tasks-axi create. */
+export function taskInputToRow(input: TaskInput): Record<string, unknown> {
+  const body: Record<string, unknown> = { id: input.id, title: input.title };
+  const linkText = (input.links ?? [])
+    .map((l) => l.url)
+    .filter((url) => !input.title.includes(url));
+  if (linkText.length > 0) body.title = `${input.title} ${linkText.join(" ")}`;
+  if (input.body !== undefined) body.body = input.body;
+  if (input.kind !== undefined) body.kind = input.kind;
+  if (input.repo !== undefined) body.repo = input.repo;
+  if (input.priority !== undefined) {
+    if (input.priority > 3) {
+      throw new AxiError(
+        `Fleet Tasks priorities are p0-p3; ${input.priority} has no lane`,
+        "VALIDATION_ERROR",
+        ["Pass --priority 0, 1, 2 or 3"],
+      );
+    }
+    body.priority = `p${Math.max(input.priority, 0)}`;
+  }
+  if (input.created) body.created_at = `${input.created}T00:00:00Z`;
+  for (const key of META_INPUTS) {
+    const value = input.meta?.[key];
+    if (value !== undefined) body[key] = value;
+  }
+
+  if (input.state === "in_flight") body.start_active = true;
+  if (input.state === "done") body.lane = "done";
+
+  const hold = input.hold;
+  if (hold) {
+    const options =
+      body.options_json && typeof body.options_json === "object"
+        ? { ...(body.options_json as Record<string, unknown>) }
+        : {};
+    options.note = hold.reason;
+    if (hold.kind === "captain") {
+      body.owner = "arjun";
+      if (!hold.until) body.lane = "captain";
+    } else {
+      if (hold.kind && hold.kind !== "parked" && hold.kind !== "future") {
+        options.hold_kind = hold.kind;
+      }
+      if (!hold.until) body.lane = "parked";
+      if (!hold.until && hold.kind === "future") options.hold_kind = "future";
+    }
+    // Local midnight, so the row wakes on the date the caller named.
+    if (hold.until) {
+      body.wake_at = new Date(`${hold.until}T00:00:00`).toISOString();
+    }
+    body.options_json = options;
+    delete body.start_active;
+  }
+  return body;
+}
+
+/** Closing is permanent, so check --pr / --report the way markdown does. */
+function requireTypedLink(kind: "pr" | "report", url: string): string {
+  if (deriveLinks(url).some((l) => l.kind === kind && l.url === url))
+    return url;
+  const expected =
+    kind === "pr" ? PR_URL_EXPECTED : "a data/<id>/report.md path";
+  throw new AxiError(
+    `Task ${kind} link must be ${expected}`,
+    "VALIDATION_ERROR",
+  );
+}
+
+/** True when every change the patch asks for is already on the row. */
+function patchIsSatisfied(row: FtRow, patch: TaskPatch): boolean {
+  // The only patch callers send here is a retried `done` on a closed row, so
+  // it is checked against the close proof Fleet Tasks stored, not the prose.
+  const proof = row.proof_json ?? {};
+  const asked = Object.entries(patch).filter(([, v]) => v !== undefined);
+  return asked.every(([key, value]) => {
+    if (key === "addLinks") {
+      return (value as TaskLink[]).every((link) =>
+        link.kind === "pr"
+          ? proof.pr_url === link.url
+          : link.kind === "report" && proof.report_path === link.url,
+      );
+    }
+    if (key === "addBodyLines") {
+      return (value as string[]).every((line) => proof.reason === line);
+    }
+    return false;
+  });
+}
+
+interface ApiErrorBody {
+  error?: string;
+  message?: string;
+}
+
+export class FleetTasksStore implements Store {
+  private readonly base: string;
+  private readonly token?: string;
+  private readonly actor?: string;
+  private readonly claimGeneration?: string;
+  private readonly timeoutMs: number;
+  private readonly today: () => string;
+  private readonly now: () => number;
+  private readonly listCap: number;
+
+  constructor(options: FleetTasksStoreOptions) {
+    let parsed: URL;
+    try {
+      parsed = new URL(options.url);
+    } catch {
+      throw new AxiError(
+        `Invalid Fleet Tasks URL: ${options.url}`,
+        "VALIDATION_ERROR",
+        ["Set TASKS_AXI_FLEET_TASKS_URL to e.g. http://127.0.0.1:3109"],
+      );
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new AxiError(
+        `Fleet Tasks URL must be http or https: ${options.url}`,
+        "VALIDATION_ERROR",
+      );
+    }
+    this.base = options.url.replace(/\/+$/, "");
+    if (options.token) this.token = options.token;
+    if (options.actor) this.actor = options.actor;
+    if (options.claim) this.claimGeneration = options.claim;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_FLEET_TASKS_TIMEOUT_MS;
+    this.today = options.today ?? currentLocalDate;
+    this.now = options.now ?? Date.now;
+    this.listCap = options.listCap ?? LIST_CAP;
+  }
+
+  capabilities(): Capabilities {
+    return {
+      backend: FLEET_TASKS_BACKEND,
+      deps: true,
+      prune: false,
+      remove: false,
+      claims: true,
+      comments: false,
+      fullTextSearch: false,
+      realtimeSync: true,
+      customStates: true,
+      serverMintsIds: false,
+      publicFollowups: false,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // HTTP
+  // -------------------------------------------------------------------------
+
+  private async request<T>(
+    method: "GET" | "POST",
+    path: string,
+    payload?: unknown,
+  ): Promise<T> {
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      "x-fleet-harness": "tasks-axi",
+    };
+    if (this.token) headers.Authorization = `Bearer ${this.token}`;
+    if (this.actor) headers["x-fleet-actor"] = this.actor;
+    if (payload !== undefined) headers["Content-Type"] = "application/json";
+
+    let res: Response;
+    let text: string;
+    try {
+      // The timeout covers the body too, so it is read inside the same guard.
+      res = await fetch(`${this.base}${path}`, {
+        method,
+        headers,
+        ...(payload !== undefined ? { body: JSON.stringify(payload) } : {}),
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+      text = await res.text();
+    } catch (err) {
+      const cause = err instanceof Error ? err.message : String(err);
+      throw new AxiError(
+        `Fleet Tasks at ${this.base} is unreachable (${method} ${path}): ${cause}`,
+        "UNAVAILABLE",
+        [
+          "Check that Fleet Tasks is running and TASKS_AXI_FLEET_TASKS_URL points at it",
+        ],
+      );
+    }
+
+    let body: unknown;
+    try {
+      body = text === "" ? {} : JSON.parse(text);
+    } catch {
+      throw new AxiError(
+        `Fleet Tasks answered ${method} ${path} with ${res.status} and a non-JSON body`,
+        "UNAVAILABLE",
+      );
+    }
+    if (res.ok) return body as T;
+    throw this.apiError(method, path, res.status, body as ApiErrorBody);
+  }
+
+  private apiError(
+    method: string,
+    path: string,
+    status: number,
+    body: ApiErrorBody,
+  ): AxiError {
+    const detail = `${body.error ?? "error"}: ${body.message ?? "no message"}`;
+    const message = `Fleet Tasks refused ${method} ${path} (${status} ${detail})`;
+    if (status === 400) return new AxiError(message, "VALIDATION_ERROR");
+    if (status === 404) return new AxiError(message, "NOT_FOUND");
+    if (status === 409) return new AxiError(message, "CONFLICT");
+    if (status === 401 || status === 403) {
+      return new AxiError(message, "FORBIDDEN", [
+        "Set TASKS_AXI_FLEET_TASKS_TOKEN to a token whose role may do this",
+      ]);
+    }
+    return new AxiError(message, "UNAVAILABLE");
+  }
+
+  private taskPath(id: string, action?: string): string {
+    // GET /api/tasks/ready is the ready list; percent-encoding one letter keeps
+    // a row named "ready" on the /:id routes (Express decodes the parameter).
+    const segment = id === "ready" ? "%72eady" : encodeURIComponent(id);
+    const base = `/api/tasks/${segment}`;
+    return action ? `${base}/${action}` : base;
+  }
+
+  private async show(id: string): Promise<FtShow | null> {
+    try {
+      const shown = await this.request<FtShow>("GET", this.taskPath(id));
+      return shown.task ? shown : null;
+    } catch (err) {
+      if (err instanceof AxiError && err.code === "NOT_FOUND") return null;
+      throw err;
+    }
+  }
+
+  private async requireShow(id: string): Promise<FtShow> {
+    const shown = await this.show(id);
+    if (!shown) {
+      throw new AxiError(`Task "${id}" not found in Fleet Tasks`, "NOT_FOUND");
+    }
+    return shown;
+  }
+
+  private toTask(shown: FtShow, claim?: FtClaim | null): Task {
+    return rowToTask(
+      shown.task,
+      {
+        claim: claim !== undefined ? claim : (shown.claim ?? null),
+        deps: shown.deps ?? [],
+      },
+      this.today(),
+      this.now(),
+    );
+  }
+
+  private async listRows(
+    lane: string | undefined,
+    query: TaskQuery,
+  ): Promise<FtRow[]> {
+    const params = new URLSearchParams({ limit: String(this.listCap) });
+    if (lane) params.set("lane", lane);
+    if (query.repo) params.set("repo", query.repo);
+    if (query.kind) params.set("kind", query.kind);
+    const body = await this.request<{ tasks: FtRow[] }>(
+      "GET",
+      `/api/tasks?${params.toString()}`,
+    );
+    const rows = body.tasks ?? [];
+    // Closed lanes come newest first, so a capped read only drops the oldest
+    // closed rows; a capped read of open work would silently lose live rows.
+    if (rows.length < this.listCap || (lane && CLOSED_LANES.has(lane))) {
+      return rows;
+    }
+    // The API has no paging, so a capped read of all open work is split by
+    // lane, which lifts the cap to one per lane.
+    if (!lane) {
+      const perLane: FtRow[] = [];
+      for (const open of OPEN_LANES) {
+        perLane.push(...(await this.listRows(open, query)));
+      }
+      return perLane;
+    }
+    throw new AxiError(
+      `Fleet Tasks returned its ${this.listCap}-row cap for the ${lane} lane, so the list would be incomplete`,
+      "UNSUPPORTED",
+      [`Close or drop rows in the ${lane} lane, then retry`],
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Store
+  // -------------------------------------------------------------------------
+
+  async get(id: string): Promise<Task | null> {
+    const shown = await this.show(id);
+    return shown ? this.toTask(shown) : null;
+  }
+
+  async list(query: TaskQuery): Promise<{ items: Task[]; total: number }> {
+    const lanes: (string | undefined)[] =
+      query.state === "in_flight"
+        ? ["active"]
+        : query.state === "done"
+          ? ["done", "dropped"]
+          : query.state === "queued"
+            ? [undefined]
+            : [undefined, "done", "dropped"];
+    const rows: FtRow[] = [];
+    for (const lane of lanes) rows.push(...(await this.listRows(lane, query)));
+    const today = this.today();
+    const nowMs = this.now();
+    let items = rows.map((row) => rowToTask(row, {}, today, nowMs));
+    if (query.state) items = items.filter((t) => t.state === query.state);
+    const total = items.length;
+    if (query.limit !== undefined && query.limit >= 0) {
+      items = items.slice(0, query.limit);
+    }
+    return { items, total };
+  }
+
+  async create(input: TaskInput): Promise<Task> {
+    if (input.public_followup) {
+      throw unsupported("public follow-ups", FLEET_TASKS_BACKEND);
+    }
+    const body = await this.request<{
+      task: FtRow;
+      claim?: FtClaim | null;
+      deduped?: boolean;
+    }>("POST", "/api/tasks", taskInputToRow(input));
+    if (body.deduped && body.task.id !== input.id) {
+      throw new AxiError(
+        `Fleet Tasks folded "${input.id}" into open task "${body.task.id}" by dedupe_key`,
+        "CONFLICT",
+        [`Run \`tasks-axi show ${body.task.id}\``],
+      );
+    }
+    const deps = input.deps ?? [];
+    for (const [index, dep] of deps.entries()) {
+      try {
+        await this.postDep(input.id, dep);
+      } catch (err) {
+        const missing = deps.slice(index).map((d) => d.id);
+        const cause = err instanceof Error ? err.message : String(err);
+        const claimed = body.claim?.generation
+          ? ` (claim ${body.claim.generation})`
+          : "";
+        throw new AxiError(
+          `Created "${input.id}"${claimed} but could not link ${missing.join(", ")}: ${cause}`,
+          "CONFLICT",
+          missing.map(
+            (m) =>
+              `Run \`tasks-axi block ${input.id} --by ${m} --backend ${FLEET_TASKS_BACKEND}\``,
+          ),
+        );
+      }
+    }
+    // Re-read: the server picks the lane (operator filings land in inbox). A
+    // failed re-read falls back to the create response, which alone carries a
+    // start-active claim's one-time generation.
+    let shown: FtShow;
+    try {
+      shown = await this.requireShow(input.id);
+    } catch (err) {
+      if (!body.claim) throw err;
+      shown = {
+        task: body.task,
+        deps: deps.map((dep) => ({
+          task_id: input.id,
+          depends_on_id: dep.id,
+          rel_type: DEP_TO_REL[dep.type],
+        })),
+      };
+    }
+    return this.toTask(shown, body.claim ?? shown.claim ?? null);
+  }
+
+  async update(id: string, patch: TaskPatch): Promise<TaskUpdateResult> {
+    // The API cannot edit a row, so only a patch the row already satisfies
+    // succeeds, which keeps a retried `done --pr/--report/--note` idempotent.
+    const current = await this.requireShow(id);
+    const task = this.toTask(current);
+    if (patchIsSatisfied(current.task, patch)) return { task, changed: [] };
+    throw unsupported(
+      "editing a task (the Fleet Tasks API has no update route)",
+      FLEET_TASKS_BACKEND,
+    );
+  }
+
+  async remove(id: string): Promise<Task> {
+    void id;
+    throw unsupported(
+      "removing a task (the Fleet Tasks API has no delete route)",
+      FLEET_TASKS_BACKEND,
+    );
+  }
+
+  async transition(
+    id: string,
+    to: State,
+    opts: TransitionOpts = {},
+  ): Promise<Task> {
+    const current = await this.requireShow(id);
+    const lane = current.task.lane;
+    if (stateOf(lane, current.claim, this.now()) === to) {
+      // A live lease is only "already" ours when this actor holds it; any
+      // other holder is the server's call (409 already_claimed).
+      const ownLease =
+        to !== "in_flight" ||
+        (this.actor !== undefined && current.claim?.claimed_by === this.actor);
+      if (ownLease) return this.toTask(current);
+    }
+
+    if (to === "in_flight") {
+      const body = await this.request<{ task: FtRow; claim: FtClaim }>(
+        "POST",
+        this.taskPath(id, "claim"),
+        {},
+      );
+      // Build the result from the claim response itself: its generation is
+      // shown only once, so a failed re-read must not lose it.
+      return this.toTask({ ...current, task: body.task }, body.claim);
+    }
+
+    if (to === "done") {
+      const proof: Record<string, string> = {};
+      if (opts.pr) proof.pr_url = requireTypedLink("pr", opts.pr);
+      if (opts.report)
+        proof.report_path = requireTypedLink("report", opts.report);
+      const payload: Record<string, unknown> = { expected_lane: lane };
+      if (Object.keys(proof).length > 0) payload.proof = proof;
+      if (opts.note) payload.reason = opts.note;
+      if (this.claimGeneration) payload.generation = this.claimGeneration;
+      await this.request("POST", this.taskPath(id, "done"), payload);
+      return this.toTask(await this.requireShow(id));
+    }
+
+    // to === "queued"
+    if (CLOSED_LANES.has(lane)) {
+      throw unsupported(
+        "reopening a closed task (Fleet Tasks closes rows for good)",
+        FLEET_TASKS_BACKEND,
+      );
+    }
+    const payload: Record<string, unknown> = {};
+    if (this.claimGeneration) payload.generation = this.claimGeneration;
+    if (opts.note) payload.reason = opts.note;
+    await this.request("POST", this.taskPath(id, "release"), payload);
+    return this.toTask(await this.requireShow(id));
+  }
+
+  private async postDep(id: string, dep: Dep): Promise<void> {
+    await this.request("POST", this.taskPath(id, "deps"), {
+      depends_on_id: dep.id,
+      rel_type: DEP_TO_REL[dep.type],
+    });
+  }
+
+  async addDep(id: string, dep: Dep): Promise<boolean> {
+    const current = await this.requireShow(id);
+    const rel = DEP_TO_REL[dep.type];
+    const exists = (current.deps ?? []).some(
+      (d) =>
+        d.task_id === id && d.depends_on_id === dep.id && d.rel_type === rel,
+    );
+    if (exists) return false;
+    await this.postDep(id, dep);
+    return true;
+  }
+
+  async removeDep(id: string, dep: Dep): Promise<boolean> {
+    void id;
+    void dep;
+    throw unsupported(
+      "removing a dependency (the Fleet Tasks API has no route for it)",
+      FLEET_TASKS_BACKEND,
+    );
+  }
+
+  async updatePublicFollowup(
+    id: string,
+    mutation: PublicFollowupMutation,
+  ): Promise<Task> {
+    void id;
+    void mutation;
+    throw unsupported("public follow-ups", FLEET_TASKS_BACKEND);
+  }
+}

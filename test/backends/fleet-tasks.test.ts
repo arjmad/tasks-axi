@@ -1,0 +1,1060 @@
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from "node:http";
+import type { AddressInfo } from "node:net";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  FleetTasksStore,
+  rowToTask,
+  taskInputToRow,
+} from "../../src/backends/fleet-tasks.js";
+import {
+  addCommand,
+  listCommand,
+  rmCommand,
+  showCommand,
+} from "../../src/commands/crud.js";
+import { publicFollowupCommand } from "../../src/commands/public-followup.js";
+import {
+  doneCommand,
+  holdCommand,
+  mvCommand,
+  readyCommand,
+  reopenCommand,
+  startCommand,
+  unblockCommand,
+} from "../../src/commands/state.js";
+import type { TasksContext } from "../../src/context.js";
+import { resolveTasksContext } from "../../src/context.js";
+
+/**
+ * A stub Fleet Tasks server: just enough of apps/tasks' HTTP API (lanes,
+ * claims with a generation, typed deps, the open-lane list default) to drive
+ * the backend end to end. Tests never reach a live Fleet Tasks.
+ */
+interface StubRow {
+  id: string;
+  title: string;
+  body: string;
+  lane: string;
+  kind: string;
+  repo: string | null;
+  priority: string;
+  owner: string;
+  domain: string;
+  wake_at: string | null;
+  options_json: Record<string, unknown> | null;
+  proof_json: Record<string, unknown> | null;
+  created_at: string;
+  updated_at: string;
+  closed_at: string | null;
+}
+
+interface StubClaim {
+  task_id: string;
+  claimed_by: string;
+  generation: string;
+  lease_expires_at: string;
+}
+
+interface Recorded {
+  method: string;
+  url: string;
+  headers: IncomingMessage["headers"];
+  body: Record<string, unknown> | undefined;
+}
+
+class StubFleetTasks {
+  rows = new Map<string, StubRow>();
+  claims = new Map<string, StubClaim>();
+  deps: { task_id: string; depends_on_id: string; rel_type: string }[] = [];
+  requests: Recorded[] = [];
+  /** Fail every GET with a 500 while set (a server that answered a claim, then fell over). */
+  failGets = false;
+  /** Set failGets as soon as a claim succeeds. */
+  failGetsAfterClaim = false;
+  /** Set failGets as soon as a create succeeds. */
+  failGetsAfterCreate = false;
+  /** Send headers and part of the body, then stall. */
+  stallBody = false;
+  /** Fail every POST /deps with a 500 while set. */
+  failDeps = false;
+  private server!: Server;
+  private seq = 0;
+  url = "";
+
+  row(partial: Partial<StubRow> & { id: string }): StubRow {
+    const row: StubRow = {
+      title: `title of ${partial.id}`,
+      body: "",
+      lane: "ready",
+      kind: "task",
+      repo: null,
+      priority: "p2",
+      owner: "fleet",
+      domain: "fleet",
+      wake_at: null,
+      options_json: null,
+      proof_json: null,
+      created_at: localNoon("2026-12-01"),
+      updated_at: localNoon("2026-12-02"),
+      closed_at: null,
+      ...partial,
+    };
+    this.rows.set(row.id, row);
+    return row;
+  }
+
+  async start(): Promise<void> {
+    this.server = createServer((req, res) => {
+      void this.handle(req, res);
+    });
+    await new Promise<void>((resolve) =>
+      this.server.listen(0, "127.0.0.1", resolve),
+    );
+    const { port } = this.server.address() as AddressInfo;
+    this.url = `http://127.0.0.1:${port}`;
+  }
+
+  async stop(): Promise<void> {
+    await new Promise<void>((resolve) => this.server.close(() => resolve()));
+  }
+
+  private blockedBy(id: string): string[] {
+    return this.deps
+      .filter((d) => d.task_id === id && d.rel_type === "blocks")
+      .map((d) => d.depends_on_id)
+      .filter((bid) => {
+        const blocker = this.rows.get(bid);
+        return !blocker || !["done", "dropped"].includes(blocker.lane);
+      });
+  }
+
+  private redacted(claim: StubClaim | undefined) {
+    if (!claim) return null;
+    const { generation: _generation, ...rest } = claim;
+    void _generation;
+    return rest;
+  }
+
+  private async handle(req: IncomingMessage, res: ServerResponse) {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : undefined;
+    this.requests.push({
+      method: req.method ?? "",
+      url: req.url ?? "",
+      headers: req.headers,
+      body,
+    });
+    if (this.stallBody) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.write("{");
+      setTimeout(() => res.destroy(), 1000);
+      return;
+    }
+    const send = (status: number, payload: unknown) => {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(payload));
+    };
+    const fail = (status: number, error: string, message: string) =>
+      send(status, { error, message });
+
+    if (this.failGets && req.method === "GET") return fail(500, "boom", "down");
+    const url = new URL(req.url ?? "/", "http://stub");
+    const parts = url.pathname
+      .split("/")
+      .filter(Boolean)
+      .map(decodeURIComponent);
+    if (parts[0] !== "api" || parts[1] !== "tasks")
+      return fail(404, "nope", "no route");
+    // Like Express, the static ready-list route matches the raw path only.
+    if (req.method === "GET" && url.pathname === "/api/tasks/ready")
+      return send(200, { tasks: [] });
+
+    if (req.method === "GET" && parts.length === 2) {
+      const lane = url.searchParams.get("lane");
+      const repo = url.searchParams.get("repo");
+      const tasks = [...this.rows.values()]
+        .filter((t) =>
+          lane ? t.lane === lane : !["done", "dropped"].includes(t.lane),
+        )
+        .filter((t) => !repo || t.repo === repo)
+        .slice(0, Number(url.searchParams.get("limit") ?? 2000))
+        .map((t) => ({
+          ...t,
+          blocked_by: this.blockedBy(t.id),
+          claim: this.redacted(this.claims.get(t.id)),
+        }));
+      return send(200, { count: tasks.length, tasks });
+    }
+
+    if (req.method === "POST" && parts.length === 2) {
+      const input = body ?? {};
+      const id = String(input.id);
+      if (this.rows.has(id))
+        return fail(409, "duplicate_id", `task id already exists: ${id}`);
+      let lane = typeof input.lane === "string" ? input.lane : "inbox";
+      if (input.owner === "arjun" && lane === "inbox") lane = "captain";
+      if (input.wake_at && lane !== "captain") lane = "scheduled";
+      if (input.start_active) lane = "active";
+      const row = this.row({
+        id,
+        title: String(input.title),
+        body: typeof input.body === "string" ? input.body : "",
+        lane,
+        kind: typeof input.kind === "string" ? input.kind : "task",
+        repo: typeof input.repo === "string" ? input.repo : null,
+        priority: typeof input.priority === "string" ? input.priority : "p2",
+        owner: typeof input.owner === "string" ? input.owner : "fleet",
+        wake_at: typeof input.wake_at === "string" ? input.wake_at : null,
+        options_json: (input.options_json as Record<string, unknown>) ?? null,
+      });
+      let claim: StubClaim | null = null;
+      if (lane === "active") {
+        claim = this.claim(
+          id,
+          String(req.headers["x-fleet-actor"] ?? "operator"),
+        );
+      }
+      if (this.failGetsAfterCreate) this.failGets = true;
+      return send(201, { task: row, claim, deduped: false });
+    }
+
+    const row = this.rows.get(parts[2]);
+    if (!row) return fail(404, "not_found", `task not found: ${parts[2]}`);
+
+    if (req.method === "GET" && parts.length === 3) {
+      return send(200, {
+        task: row,
+        claim: this.redacted(this.claims.get(row.id)),
+        deps: this.deps.filter(
+          (d) => d.task_id === row.id || d.depends_on_id === row.id,
+        ),
+        events: [],
+      });
+    }
+
+    const action = parts[3];
+    const input = body ?? {};
+    if (action === "claim") {
+      const held = this.claims.get(row.id);
+      if (held && Date.parse(held.lease_expires_at) <= NOW) {
+        this.claims.delete(row.id);
+        if (row.lane === "active") row.lane = "ready";
+      } else if (held) {
+        return fail(
+          409,
+          "already_claimed",
+          `task ${row.id} is already claimed by ${held.claimed_by}`,
+        );
+      }
+      if (row.lane !== "ready") {
+        return fail(
+          409,
+          "not_claimable",
+          `task ${row.id} is in lane ${row.lane}; only ready tasks can be claimed`,
+        );
+      }
+      row.lane = "active";
+      const claim = this.claim(
+        row.id,
+        String(req.headers["x-fleet-actor"] ?? "operator"),
+      );
+      if (this.failGetsAfterClaim) this.failGets = true;
+      return send(200, { task: row, claim, idempotent: false });
+    }
+    if (action === "done") {
+      const claim = this.claims.get(row.id);
+      if (claim && input.generation !== claim.generation) {
+        return fail(
+          409,
+          "claim_generation_mismatch",
+          "matching claim generation required",
+        );
+      }
+      if (input.expected_lane && input.expected_lane !== row.lane) {
+        return fail(409, "lane_mismatch", `task ${row.id} is in ${row.lane}`);
+      }
+      this.claims.delete(row.id);
+      row.lane = "done";
+      row.closed_at = localNoon("2026-12-10");
+      row.proof_json = {
+        ...((input.proof as Record<string, unknown>) ?? {}),
+        ...(input.reason ? { reason: input.reason } : {}),
+      };
+      return send(200, { task: row });
+    }
+    if (action === "release") {
+      const claim = this.claims.get(row.id);
+      if (!claim)
+        return fail(409, "not_claimed", `task ${row.id} has no active claim`);
+      if (input.generation !== claim.generation) {
+        return fail(
+          409,
+          "claim_generation_mismatch",
+          "claim generation does not match",
+        );
+      }
+      this.claims.delete(row.id);
+      row.lane = "ready";
+      return send(200, { task: row });
+    }
+    if (action === "deps") {
+      if (this.failDeps) return fail(500, "boom", "deps down");
+      const dependsOn = String(input.depends_on_id);
+      if (!this.rows.has(dependsOn)) {
+        return fail(
+          404,
+          "not_found",
+          `dependency target not found: ${dependsOn}`,
+        );
+      }
+      const relType = String(input.rel_type ?? "blocks");
+      if (
+        !this.deps.some(
+          (d) =>
+            d.task_id === row.id &&
+            d.depends_on_id === dependsOn &&
+            d.rel_type === relType,
+        )
+      ) {
+        this.deps.push({
+          task_id: row.id,
+          depends_on_id: dependsOn,
+          rel_type: relType,
+        });
+      }
+      return send(201, { ok: true });
+    }
+    return fail(404, "nope", "no route");
+  }
+
+  private claim(id: string, actor: string): StubClaim {
+    const claim: StubClaim = {
+      task_id: id,
+      claimed_by: actor,
+      generation: `gen-${++this.seq}`,
+      lease_expires_at: "2026-12-10T13:00:00.000Z",
+    };
+    this.claims.set(id, claim);
+    return claim;
+  }
+
+  writes(): Recorded[] {
+    return this.requests.filter((r) => r.method === "POST");
+  }
+}
+
+let stub: StubFleetTasks;
+/** Pinned clock: stub leases expire at 13:00Z, so they are live at noon. */
+const NOW = Date.parse("2026-12-10T12:00:00.000Z");
+
+/** Noon local time on a date, so it reads back as that local date in any zone. */
+function localNoon(date: string): string {
+  return new Date(`${date}T12:00:00`).toISOString();
+}
+
+function ctxFor(
+  options: { claim?: string; token?: string } = {},
+): TasksContext {
+  const store = new FleetTasksStore({
+    url: stub.url,
+    actor: "tester",
+    ...(options.token ? { token: options.token } : {}),
+    ...(options.claim ? { claim: options.claim } : {}),
+    today: () => "2026-12-10",
+    now: () => NOW,
+  });
+  return {
+    store,
+    config: {
+      backend: "fleet-tasks",
+      path: "/nonexistent/backlog.md",
+      doneKeep: 10,
+      fleetTasks: { url: stub.url, timeoutMs: 5000 },
+    },
+  };
+}
+
+beforeEach(async () => {
+  stub = new StubFleetTasks();
+  await stub.start();
+});
+
+afterEach(async () => {
+  await stub.stop();
+});
+
+describe("fleet-tasks read mapping", () => {
+  it("maps each lane onto a state and a hold", () => {
+    const today = "2026-12-10";
+    const base = {
+      title: "t",
+      kind: "task",
+      owner: "fleet",
+      created_at: localNoon("2026-12-01"),
+    };
+    const map = (row: Record<string, unknown>) =>
+      rowToTask(
+        { id: "x-1", lane: "ready", ...base, ...row } as never,
+        {},
+        today,
+      );
+
+    expect(map({ lane: "ready" })).toMatchObject({ state: "queued" });
+    expect(map({ lane: "ready" }).hold).toBeUndefined();
+    expect(map({ lane: "active" }).state).toBe("in_flight");
+    expect(map({ lane: "done" }).state).toBe("done");
+    expect(map({ lane: "dropped" })).toMatchObject({
+      state: "done",
+      meta: { lane: "dropped" },
+    });
+    expect(map({ lane: "inbox" }).hold).toEqual({
+      reason: "in the Fleet Tasks inbox lane, awaiting triage",
+      kind: "external",
+    });
+    expect(
+      map({ lane: "captain", options_json: { ask: "Pay now?", note: "n" } })
+        .hold,
+    ).toEqual({ reason: "Pay now?", kind: "captain" });
+    expect(
+      map({
+        lane: "scheduled",
+        wake_at: localNoon("2027-01-15"),
+        options_json: { note: "mid-January" },
+      }).hold,
+    ).toEqual({ reason: "mid-January", kind: "future", until: "2027-01-15" });
+    // A captain call deferred to a date stays a captain hold.
+    expect(
+      map({
+        lane: "scheduled",
+        owner: "arjun",
+        wake_at: localNoon("2027-01-15"),
+      }).hold,
+    ).toMatchObject({ kind: "captain", until: "2027-01-15" });
+    // A wake date already reached keeps the hold (the lane still holds it).
+    expect(
+      map({ lane: "scheduled", wake_at: localNoon("2026-12-10") }).hold,
+    ).toEqual({ reason: "scheduled", kind: "future" });
+    expect(
+      map({
+        lane: "parked",
+        options_json: { note: "vendor", hold_kind: "external" },
+      }).hold,
+    ).toEqual({ reason: "vendor", kind: "external" });
+    expect(map({ lane: "parked" }).hold).toEqual({
+      reason: "parked",
+      kind: "parked",
+    });
+  });
+
+  it("maps priority, dates, links, deps, claim and Fleet columns", () => {
+    const task = rowToTask(
+      {
+        id: "ship-1",
+        title: "ship it https://github.com/o/r/pull/7",
+        body: "  indented body\n  kept verbatim",
+        lane: "active",
+        kind: "ship",
+        repo: "apps",
+        priority: "p0",
+        owner: "fleet",
+        domain: "ecomills",
+        due_at: "2026-12-31",
+        options_json: null,
+        proof_json: { report_path: "data/ship-1/report.md" },
+        created_at: localNoon("2026-12-01"),
+        updated_at: localNoon("2026-12-03"),
+        closed_at: null,
+      },
+      {
+        claim: { claimed_by: "cade", lease_expires_at: "2026-12-10T13:00:00Z" },
+        deps: [
+          { task_id: "ship-1", depends_on_id: "a-1", rel_type: "blocks" },
+          { task_id: "ship-1", depends_on_id: "p-1", rel_type: "parent" },
+          {
+            task_id: "ship-1",
+            depends_on_id: "d-1",
+            rel_type: "discovered_from",
+          },
+          { task_id: "ship-1", depends_on_id: "s-1", rel_type: "supersedes" },
+          { task_id: "other", depends_on_id: "ship-1", rel_type: "blocks" },
+        ],
+      },
+      "2026-12-10",
+      NOW,
+    );
+    expect(task).toMatchObject({
+      id: "ship-1",
+      state: "in_flight",
+      kind: "ship",
+      repo: "apps",
+      priority: 0,
+      created: "2026-12-01",
+      updated: "2026-12-03",
+      body: "  indented body\n  kept verbatim",
+    });
+    expect(task.closed).toBeUndefined();
+    expect(task.links).toEqual([
+      { kind: "pr", url: "https://github.com/o/r/pull/7" },
+      { kind: "report", url: "data/ship-1/report.md" },
+    ]);
+    expect(task.deps).toEqual([
+      { type: "blocked-by", id: "a-1" },
+      { type: "parent", id: "p-1" },
+      { type: "discovered-from", id: "d-1" },
+    ]);
+    expect(task.meta).toMatchObject({
+      lane: "active",
+      domain: "ecomills",
+      due_at: "2026-12-31",
+      claim: { claimed_by: "cade" },
+    });
+  });
+
+  it("lists open and closed lanes, with blockers from blocked_by", async () => {
+    stub.row({ id: "blocker-1", lane: "ready" });
+    stub.row({ id: "work-1", lane: "ready", repo: "apps" });
+    stub.row({ id: "triage-1", lane: "inbox", kind: "noticed" });
+    stub.row({
+      id: "shipped-1",
+      lane: "done",
+      closed_at: localNoon("2026-12-09"),
+    });
+    stub.deps.push({
+      task_id: "work-1",
+      depends_on_id: "blocker-1",
+      rel_type: "blocks",
+    });
+
+    const store = ctxFor().store;
+    const all = (await store.list({})).items;
+    expect(all.map((t) => [t.id, t.state])).toEqual([
+      ["blocker-1", "queued"],
+      ["work-1", "queued"],
+      ["triage-1", "queued"],
+      ["shipped-1", "done"],
+    ]);
+    expect(all.find((t) => t.id === "work-1")?.deps).toEqual([
+      { type: "blocked-by", id: "blocker-1" },
+    ]);
+    expect(
+      (await store.list({ state: "done" })).items.map((t) => t.id),
+    ).toEqual(["shipped-1"]);
+    expect((await store.list({ repo: "apps" })).items.map((t) => t.id)).toEqual(
+      ["work-1"],
+    );
+    // Only reads went out, and every one carried the actor and harness.
+    expect(stub.writes()).toEqual([]);
+    expect(stub.requests[0].headers["x-fleet-actor"]).toBe("tester");
+    expect(stub.requests[0].headers["x-fleet-harness"]).toBe("tasks-axi");
+  });
+
+  it("derives ready and held like Fleet Tasks' own lanes", async () => {
+    stub.row({ id: "blocker-1", lane: "ready" });
+    stub.row({ id: "work-1", lane: "ready" });
+    stub.row({ id: "triage-1", lane: "inbox", kind: "noticed" });
+    stub.row({
+      id: "call-1",
+      lane: "captain",
+      kind: "captain",
+      owner: "arjun",
+    });
+    stub.deps.push({
+      task_id: "work-1",
+      depends_on_id: "blocker-1",
+      rel_type: "blocks",
+    });
+
+    const out = await readyCommand([], ctxFor());
+    expect(out).toContain("blocker-1");
+    expect(out).not.toContain("work-1");
+    expect(out).not.toContain("triage-1");
+    expect(out).not.toContain("call-1");
+
+    const held = await listCommand(["--state", "held"], ctxFor());
+    expect(held).toContain("triage-1");
+    expect(held).toContain("call-1");
+  });
+
+  it("shows a row with its edges and returns null for a missing one", async () => {
+    stub.row({ id: "blocker-1", lane: "ready" });
+    stub.row({ id: "work-1", lane: "ready", body: "notes" });
+    stub.deps.push({
+      task_id: "work-1",
+      depends_on_id: "blocker-1",
+      rel_type: "blocks",
+    });
+    const store = ctxFor().store;
+    expect(await store.get("missing-1")).toBeNull();
+    const out = await showCommand(["work-1", "--full"], ctxFor());
+    expect(out).toContain("blocked_by: blocker-1");
+    expect(out).toContain("body: notes");
+  });
+
+  it("sends the bearer token only in the Authorization header", async () => {
+    stub.row({ id: "work-1" });
+    await ctxFor({ token: "s3cret" }).store.list({});
+    expect(stub.requests[0].headers.authorization).toBe("Bearer s3cret");
+    expect(stub.requests[0].url).not.toContain("s3cret");
+  });
+});
+
+describe("fleet-tasks writes", () => {
+  it("creates a row, links its blockers and returns the server's lane", async () => {
+    stub.row({ id: "blocker-1", lane: "ready" });
+    const task = await ctxFor().store.create({
+      id: "new-1",
+      title: "New work",
+      kind: "ship",
+      repo: "apps",
+      priority: 1,
+      body: "why",
+      deps: [{ type: "blocked-by", id: "blocker-1" }],
+    });
+    // Operator filings land in the inbox, so the new row reads as held.
+    expect(task).toMatchObject({
+      id: "new-1",
+      state: "queued",
+      kind: "ship",
+      priority: 1,
+      hold: { kind: "external" },
+      deps: [{ type: "blocked-by", id: "blocker-1" }],
+    });
+    const [create, dep] = stub.writes();
+    expect(create.body).toEqual({
+      id: "new-1",
+      title: "New work",
+      body: "why",
+      kind: "ship",
+      repo: "apps",
+      priority: "p1",
+    });
+    expect(dep.url).toBe("/api/tasks/new-1/deps");
+    expect(dep.body).toEqual({
+      depends_on_id: "blocker-1",
+      rel_type: "blocks",
+    });
+  });
+
+  it("maps holds and start onto the create body", () => {
+    const base = { id: "h-1", title: "t" };
+    expect(taskInputToRow({ ...base, state: "in_flight" })).toMatchObject({
+      start_active: true,
+    });
+    expect(
+      taskInputToRow({
+        ...base,
+        hold: { reason: "his call", kind: "captain" },
+      }),
+    ).toMatchObject({
+      owner: "arjun",
+      lane: "captain",
+      options_json: { note: "his call" },
+    });
+    expect(
+      taskInputToRow({
+        ...base,
+        hold: { reason: "later", kind: "future", until: "2027-01-02" },
+      }),
+    ).toMatchObject({
+      wake_at: new Date("2027-01-02T00:00:00").toISOString(),
+      options_json: { note: "later" },
+    });
+    expect(
+      taskInputToRow({ ...base, hold: { reason: "vendor", kind: "external" } }),
+    ).toMatchObject({
+      lane: "parked",
+      options_json: { note: "vendor", hold_kind: "external" },
+    });
+    expect(taskInputToRow({ ...base, priority: 3 })).toMatchObject({
+      priority: "p3",
+    });
+    expect(() => taskInputToRow({ ...base, priority: 4 })).toThrow(/p0-p3/);
+    expect(
+      taskInputToRow({
+        ...base,
+        links: [{ kind: "pr", url: "https://github.com/o/r/pull/1" }],
+      }),
+    ).toMatchObject({ title: "t https://github.com/o/r/pull/1" });
+  });
+
+  it("hints at the hold after add and at the claim after start", async () => {
+    const added = await addCommand(["triage-9", "Look at this"], ctxFor());
+    expect(added).toContain("tasks-axi show triage-9");
+    expect(added).not.toContain("tasks-axi start triage-9");
+
+    stub.row({ id: "work-9", lane: "ready" });
+    const started = await startCommand(["work-9"], ctxFor());
+    expect(started).toContain(
+      "Run `tasks-axi done work-9 --pr <url>` with TASKS_AXI_FLEET_TASKS_CLAIM=gen-1 set when it ships",
+    );
+  });
+
+  it("claims on start and hands the generation back once", async () => {
+    stub.row({ id: "work-1", lane: "ready" });
+    const out = JSON.parse(await startCommand(["work-1", "--json"], ctxFor()));
+    expect(out).toMatchObject({
+      ok: true,
+      action: "start",
+      task: {
+        state: "in_flight",
+        meta: {
+          lane: "active",
+          claim: { claimed_by: "tester", generation: "gen-1" },
+        },
+      },
+    });
+    // Reads never carry the generation.
+    const shown = await ctxFor().store.get("work-1");
+    expect(shown?.meta?.claim).toMatchObject({ claimed_by: "tester" });
+    expect(
+      (shown?.meta?.claim as Record<string, unknown>).generation,
+    ).toBeUndefined();
+  });
+
+  it("keeps the generation when the server fails right after the claim", async () => {
+    stub.row({ id: "work-1", lane: "ready" });
+    stub.failGetsAfterClaim = true;
+    const out = await startCommand(["work-1"], ctxFor());
+    expect(stub.failGets).toBe(true);
+    expect(out).toContain("ok: start work-1 -> In flight (claim gen-1)");
+
+    stub.failGets = false;
+    stub.failGetsAfterClaim = false;
+    stub.row({ id: "blocker-1", lane: "ready" });
+    stub.failGetsAfterCreate = true;
+    const added = JSON.parse(
+      await addCommand(
+        ["new-1", "New", "--start", "--blocked-by", "blocker-1", "--json"],
+        ctxFor(),
+      ),
+    );
+    expect(stub.failGets).toBe(true);
+    expect(added.task.meta.claim.generation).toMatch(/^gen-/);
+    expect(added.task.deps).toEqual([{ type: "blocked-by", id: "blocker-1" }]);
+  });
+
+  it("treats an expired lease as queued, ready and reclaimable", async () => {
+    stub.row({ id: "stale-1", lane: "active" });
+    stub.claims.set("stale-1", {
+      task_id: "stale-1",
+      claimed_by: "gone",
+      generation: "gen-old",
+      lease_expires_at: "2026-12-10T11:00:00.000Z",
+    });
+    const ctx = ctxFor();
+    expect((await ctx.store.get("stale-1"))?.state).toBe("queued");
+    expect(await readyCommand([], ctx)).toContain("stale-1");
+    const started = JSON.parse(await startCommand(["stale-1", "--json"], ctx));
+    expect(started.already).toBeUndefined();
+    expect(started.task.meta.claim).toMatchObject({
+      claimed_by: "tester",
+      generation: "gen-1",
+    });
+    expect(stub.writes().map((w) => w.url)).toEqual([
+      "/api/tasks/stale-1/claim",
+    ]);
+  });
+
+  it("lets the server refuse a live lease another worker holds", async () => {
+    stub.row({ id: "theirs-1", lane: "active" });
+    stub.claims.set("theirs-1", {
+      task_id: "theirs-1",
+      claimed_by: "someone-else",
+      generation: "gen-theirs",
+      lease_expires_at: "2026-12-10T13:00:00.000Z",
+    });
+    await expect(startCommand(["theirs-1"], ctxFor())).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: expect.stringContaining("already claimed by someone-else"),
+    });
+
+    // This actor's own live lease is an idempotent `already`, with no write.
+    stub.row({ id: "mine-1", lane: "ready" });
+    await startCommand(["mine-1"], ctxFor());
+    const writes = stub.writes().length;
+    const again = JSON.parse(
+      await startCommand(["mine-1", "--json"], ctxFor()),
+    );
+    expect(again.already).toBe(true);
+    expect(stub.writes().length).toBe(writes);
+  });
+
+  it("refuses to start a row the server will not claim", async () => {
+    stub.row({ id: "triage-1", lane: "inbox" });
+    await expect(startCommand(["triage-1"], ctxFor())).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: expect.stringContaining("only ready tasks can be claimed"),
+    });
+  });
+
+  it("closes a claimed row with its generation and proof", async () => {
+    stub.row({ id: "work-1", lane: "ready", kind: "ship" });
+    const started = JSON.parse(
+      await startCommand(["work-1", "--json"], ctxFor()),
+    );
+    const generation = started.task.meta.claim.generation as string;
+    await expect(
+      doneCommand(
+        ["work-1", "--pr", "https://github.com/o/r/pull/9"],
+        ctxFor(),
+      ),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+
+    const args = [
+      "work-1",
+      "--pr",
+      "https://github.com/o/r/pull/9",
+      "--note",
+      "landed",
+    ];
+    const out = await doneCommand(args, ctxFor({ claim: generation }));
+    expect(out).toContain("ok: done work-1 -> Done");
+    const done = stub.writes().at(-1)!;
+    expect(done.url).toBe("/api/tasks/work-1/done");
+    expect(done.body).toEqual({
+      expected_lane: "active",
+      proof: { pr_url: "https://github.com/o/r/pull/9" },
+      reason: "landed",
+      generation,
+    });
+    expect((await ctxFor().store.get("work-1"))?.links).toContainEqual({
+      kind: "pr",
+      url: "https://github.com/o/r/pull/9",
+    });
+
+    // A retry with the same proof is idempotent; a new proof is refused.
+    const writes = stub.writes().length;
+    expect(await doneCommand(args, ctxFor())).toContain("already");
+    await expect(
+      doneCommand(
+        ["work-1", "--pr", "https://github.com/o/r/pull/10"],
+        ctxFor(),
+      ),
+    ).rejects.toMatchObject({ code: "UNSUPPORTED" });
+    expect(stub.writes().length).toBe(writes);
+  });
+
+  it("matches a retried close against the stored proof, not the prose", async () => {
+    stub.row({
+      id: "closed-1",
+      lane: "done",
+      title: "Ship it https://github.com/o/r/pull/3",
+      body: "landed",
+      proof_json: { pr_url: "https://github.com/o/r/pull/4", reason: "merged" },
+    });
+    for (const args of [
+      ["closed-1", "--pr", "https://github.com/o/r/pull/3"],
+      ["closed-1", "--note", "landed"],
+    ]) {
+      await expect(doneCommand(args, ctxFor())).rejects.toMatchObject({
+        code: "UNSUPPORTED",
+      });
+    }
+    expect(
+      await doneCommand(
+        [
+          "closed-1",
+          "--pr",
+          "https://github.com/o/r/pull/4",
+          "--note",
+          "merged",
+        ],
+        ctxFor(),
+      ),
+    ).toContain("already");
+    expect(stub.writes()).toEqual([]);
+  });
+
+  it("refuses a malformed --pr before the permanent close", async () => {
+    stub.row({ id: "ship-1", lane: "ready", kind: "ship" });
+    await expect(
+      doneCommand(["ship-1", "--pr", "123"], ctxFor()),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    expect(stub.writes()).toEqual([]);
+  });
+
+  it("releases a claim on reopen and refuses to reopen a closed row", async () => {
+    stub.row({ id: "work-1", lane: "ready" });
+    const line = await startCommand(["work-1"], ctxFor());
+    expect(line).toContain("ok: start work-1 -> In flight (claim gen-1)");
+    const generation = /\(claim ([^)]+)\)/.exec(line)?.[1];
+    expect(generation).toBeDefined();
+    const out = await reopenCommand(["work-1"], ctxFor({ claim: generation }));
+    expect(out).toContain("ok: reopen work-1 -> Queued");
+    expect(stub.rows.get("work-1")?.lane).toBe("ready");
+
+    stub.row({ id: "shipped-1", lane: "done" });
+    const before = stub.writes().length;
+    await expect(reopenCommand(["shipped-1"], ctxFor())).rejects.toMatchObject({
+      code: "UNSUPPORTED",
+    });
+    expect(stub.writes().length).toBe(before);
+  });
+
+  it("names the created row and its missing edges when linking fails", async () => {
+    stub.row({ id: "blocker-1" });
+    stub.failDeps = true;
+    await expect(
+      ctxFor().store.create({
+        id: "new-1",
+        title: "New",
+        deps: [{ type: "blocked-by", id: "blocker-1" }],
+      }),
+    ).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: expect.stringContaining(
+        'Created "new-1" but could not link blocker-1',
+      ),
+      suggestions: [
+        "Run `tasks-axi block new-1 --by blocker-1 --backend fleet-tasks`",
+      ],
+    });
+    expect(stub.rows.has("new-1")).toBe(true);
+
+    // A started row's one-time generation survives the partial failure.
+    await expect(
+      addCommand(
+        ["new-2", "New", "--start", "--blocked-by", "blocker-1"],
+        ctxFor(),
+      ),
+    ).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: expect.stringMatching(
+        /^Created "new-2" \(claim gen-\d+\) but could not link blocker-1/,
+      ),
+    });
+  });
+
+  it("reads and claims a row whose id is the ready route's name", async () => {
+    stub.row({ id: "ready", lane: "ready", title: "Named ready" });
+    const ctx = ctxFor();
+    expect((await ctx.store.get("ready"))?.title).toBe("Named ready");
+    const started = JSON.parse(await startCommand(["ready", "--json"], ctx));
+    expect(started.task.meta.claim.generation).toMatch(/^gen-/);
+  });
+
+  it("adds a dependency once", async () => {
+    stub.row({ id: "a-1" });
+    stub.row({ id: "b-1" });
+    const store = ctxFor().store;
+    expect(await store.addDep("a-1", { type: "blocked-by", id: "b-1" })).toBe(
+      true,
+    );
+    expect(await store.addDep("a-1", { type: "blocked-by", id: "b-1" })).toBe(
+      false,
+    );
+    expect(stub.deps).toEqual([
+      { task_id: "a-1", depends_on_id: "b-1", rel_type: "blocks" },
+    ]);
+  });
+
+  it("refuses verbs the API has no route for, before any write", async () => {
+    stub.row({ id: "a-1" });
+    stub.row({ id: "b-1" });
+    stub.deps.push({
+      task_id: "a-1",
+      depends_on_id: "b-1",
+      rel_type: "blocks",
+    });
+    const ctx = ctxFor();
+    const refusals = [
+      () => holdCommand(["a-1", "--reason", "wait", "--kind", "parked"], ctx),
+      () => unblockCommand(["a-1", "--by", "b-1"], ctx),
+      () => rmCommand(["a-1"], ctx),
+      () => mvCommand(["a-1", "--to", "/nonexistent/other.md"], ctx),
+      () => ctx.store.update("a-1", { title: "new" }),
+      () => publicFollowupCommand(["list"], ctx),
+    ];
+    for (const run of refusals) {
+      await expect(run()).rejects.toMatchObject({ code: "UNSUPPORTED" });
+    }
+    expect(stub.writes()).toEqual([]);
+  });
+});
+
+describe("fleet-tasks errors and wiring", () => {
+  it("reports an unreachable server as UNAVAILABLE", async () => {
+    const url = stub.url;
+    await stub.stop();
+    const store = new FleetTasksStore({ url, timeoutMs: 2000 });
+    await expect(store.list({})).rejects.toMatchObject({
+      code: "UNAVAILABLE",
+      message: expect.stringContaining("unreachable"),
+    });
+    // Restart so afterEach can stop it again.
+    stub = new StubFleetTasks();
+    await stub.start();
+  });
+
+  it("reports a body that stalls past the timeout as UNAVAILABLE", async () => {
+    stub.stallBody = true;
+    const store = new FleetTasksStore({ url: stub.url, timeoutMs: 200 });
+    await expect(store.list({})).rejects.toMatchObject({
+      code: "UNAVAILABLE",
+    });
+  });
+
+  it("splits a capped read of open work by lane, and refuses a capped lane", async () => {
+    stub.row({ id: "r-1", lane: "ready" });
+    stub.row({ id: "r-2", lane: "ready" });
+    stub.row({ id: "c-1", lane: "captain" });
+    const store = new FleetTasksStore({
+      url: stub.url,
+      listCap: 2,
+      today: () => "2026-12-10",
+      now: () => NOW,
+    });
+    const err = await store.list({ state: "queued" }).catch((e: unknown) => e);
+    expect(err).toMatchObject({
+      code: "UNSUPPORTED",
+      message: expect.stringContaining("cap for the ready lane"),
+    });
+    stub.rows.delete("r-2");
+    stub.row({ id: "s-1", lane: "scheduled" });
+    const ids = (await store.list({ state: "queued" })).items.map((t) => t.id);
+    expect(ids.sort()).toEqual(["c-1", "r-1", "s-1"]);
+  });
+
+  it("rejects a non-http URL", () => {
+    expect(() => new FleetTasksStore({ url: "file:///etc/passwd" })).toThrow(
+      /http or https/,
+    );
+  });
+
+  it("resolves --backend fleet-tasks with URL and token from the environment", async () => {
+    stub.row({ id: "work-1" });
+    const ctx = resolveTasksContext({
+      backend: "fleet-tasks",
+      cwd: "/nonexistent",
+      home: "/nonexistent",
+      env: {
+        TASKS_AXI_FLEET_TASKS_URL: stub.url,
+        TASKS_AXI_FLEET_TASKS_TOKEN: "tok",
+        TASKS_AXI_FLEET_TASKS_ACTOR: "env-actor",
+      },
+    });
+    expect(ctx.store.capabilities().backend).toBe("fleet-tasks");
+    expect((await ctx.store.list({})).items.map((t) => t.id)).toEqual([
+      "work-1",
+    ]);
+    expect(stub.requests[0].headers.authorization).toBe("Bearer tok");
+    expect(stub.requests[0].headers["x-fleet-actor"]).toBe("env-actor");
+  });
+
+  it("still refuses an unknown backend", () => {
+    expect(() =>
+      resolveTasksContext({
+        backend: "sqlite",
+        cwd: "/nonexistent",
+        home: "/nonexistent",
+        env: {},
+      }),
+    ).toThrow(/Unsupported backend "sqlite"/);
+  });
+});

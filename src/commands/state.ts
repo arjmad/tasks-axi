@@ -11,7 +11,14 @@ import {
   takeBoolFlag,
   takeFlag,
 } from "../args.js";
-import { renderMutation, stateLabel, taskToJson } from "../confirm.js";
+import {
+  claimGeneration,
+  claimNote,
+  listAfterWrite,
+  renderMutation,
+  stateLabel,
+  taskToJson,
+} from "../confirm.js";
 import { requireCtx, type TasksContext } from "../context.js";
 import {
   blockedIds,
@@ -19,7 +26,7 @@ import {
   readyPublicFollowups,
   readyTasks,
 } from "../derive.js";
-import { AxiError, notFound } from "../errors.js";
+import { AxiError, notFound, unsupported } from "../errors.js";
 import { formatCountLine } from "../format.js";
 import { validateDependencyId } from "../id.js";
 import type {
@@ -127,13 +134,16 @@ export async function startCommand(
   if (!current) throw notFound(id, { globals: context?.suggestionGlobals });
 
   const already = current.state === "in_flight";
-  const task = already ? current : await store.transition(id, "in_flight");
-  const all = (await store.list({})).items;
+  const task =
+    already && !store.capabilities().claims
+      ? current
+      : await store.transition(id, "in_flight");
+  const all = await listAfterWrite(store, task);
   return renderMutation({
     json,
     confirm: already
       ? `start ${id} already in flight`
-      : `start ${id} -> ${stateLabel(task.state)}`,
+      : `start ${id} -> ${stateLabel(task.state)}${claimNote(task)}`,
     already,
     jsonPayload: {
       ok: true,
@@ -145,6 +155,7 @@ export async function startCommand(
       action: "start",
       id,
       state: task.state,
+      claim: claimGeneration(task),
       globals: context?.suggestionGlobals,
     }),
   });
@@ -705,6 +716,10 @@ export async function mvCommand(
       "--to resolves to the current backlog",
       "VALIDATION_ERROR",
     );
+  }
+
+  if (!store.capabilities().remove) {
+    throw unsupported("mv", store.capabilities().backend);
   }
 
   const tasks: Task[] = [];

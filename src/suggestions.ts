@@ -16,6 +16,10 @@ export interface SuggestionContext {
    * after `add --start`).
    */
   state?: string;
+  /** The task is under an active hold, so `start` is not the next step. */
+  held?: boolean;
+  /** A one-time claim generation the next `done` must carry (fleet-tasks). */
+  claim?: string;
   globals?: SuggestionGlobals;
   filters?: SuggestionFilters;
 }
@@ -101,7 +105,7 @@ const table: Entry[] = [
     // genuinely useful next step is closing it, never "run start".
     match: (c) => c.action === "add" && c.state === "in_flight",
     lines: (c) => [
-      `Run \`tasks-axi done ${c.id} --pr <url>\` when it ships`,
+      doneHint(c),
       `Run \`tasks-axi block ${c.id} --by <other>\` to record a dependency`,
     ],
   },
@@ -109,6 +113,13 @@ const table: Entry[] = [
     match: (c) => c.action === "add" && c.state === "done",
     lines: (c) => [
       `Run \`tasks-axi reopen ${c.id}\` to move it back to queued`,
+    ],
+  },
+  {
+    match: (c) => c.action === "add" && c.held === true,
+    lines: (c) => [
+      `Run \`tasks-axi show ${c.id}\` to see why it is held`,
+      `Run \`tasks-axi block ${c.id} --by <other>\` to record a dependency`,
     ],
   },
   {
@@ -120,7 +131,7 @@ const table: Entry[] = [
   },
   {
     match: (c) => c.action === "start",
-    lines: (c) => [`Run \`tasks-axi done ${c.id} --pr <url>\` when it ships`],
+    lines: (c) => [doneHint(c)],
   },
   {
     match: (c) => c.action === "done",
@@ -175,6 +186,12 @@ const table: Entry[] = [
     lines: () => ["Run `tasks-axi list` to see the normalized backlog"],
   },
 ];
+
+function doneHint(c: SuggestionContext): string {
+  return c.claim
+    ? `Run \`tasks-axi done ${c.id} --pr <url>\` with TASKS_AXI_FLEET_TASKS_CLAIM=${c.claim} set when it ships`
+    : `Run \`tasks-axi done ${c.id} --pr <url>\` when it ships`;
+}
 
 export function getSuggestions(ctx: SuggestionContext): string[] {
   for (const entry of table) {

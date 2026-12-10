@@ -249,13 +249,48 @@ Body replacements with `--archive-body` append superseded bodies to `note-archiv
 
 ## Backends
 
-P1 ships the **markdown** backend only, behind a narrow `Store` interface so additional backends slot in without touching the CLI layer.
+Backends sit behind a narrow `Store` interface, so each one slots in without touching the CLI layer.
 
 | Backend                | Status  |
 | ---------------------- | ------- |
 | markdown               | shipped |
+| fleet-tasks            | shipped |
 | sqlite                 | planned |
 | github / jira / linear | planned |
+
+### The fleet-tasks backend
+
+`--backend fleet-tasks` reads and writes a Fleet Tasks server over its HTTP API (`/api/tasks`): a shared PostgreSQL backlog with lanes, claim leases and typed dependencies.
+
+| Setting                              | Source                                                                                                            |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
+| URL                                  | `TASKS_AXI_FLEET_TASKS_URL`, else `[fleet-tasks] url` in `~/.tasks-axi/config.toml`, else `http://127.0.0.1:3109` |
+| Bearer token                         | `TASKS_AXI_FLEET_TASKS_TOKEN` (environment only, never config)                                                    |
+| Actor (`x-fleet-actor`)              | `TASKS_AXI_FLEET_TASKS_ACTOR`; the server's default for the token when unset                                      |
+| Claim generation for `done`/`reopen` | `TASKS_AXI_FLEET_TASKS_CLAIM`                                                                                     |
+| Request timeout                      | `TASKS_AXI_FLEET_TASKS_TIMEOUT_MS` (default 10000)                                                                |
+
+Each lane maps onto a state, and lanes that keep a row out of dispatch map onto a hold, so `ready` and `--state held` agree with the server:
+
+| Lane              | tasks-axi                                                                                                   |
+| ----------------- | ----------------------------------------------------------------------------------------------------------- |
+| `ready`           | queued                                                                                                      |
+| `inbox`           | queued, held (`external`, awaiting triage)                                                                  |
+| `captain`         | queued, held (`captain`)                                                                                    |
+| `scheduled`       | queued, held until `wake_at` (`captain` for a captain-owned row, else `options_json.hold_kind` or `future`) |
+| `parked`          | queued, held (`captain` for a captain-owned row, else `options_json.hold_kind` or `parked`)                 |
+| `active`          | in flight; the lease is in `meta.claim`                                                                     |
+| `done`, `dropped` | done; `meta.lane` says which                                                                                |
+
+A project `.tasks.toml` may select the backend but not the URL, because the URL decides where the token goes.
+The hold reason is `options_json.ask`, else `options_json.note`, else the lane.
+Every Fleet Tasks column the model has no field for (lane, domain, owner, due date, options, proof, claim) is in `meta`, which `--json` output carries.
+
+Writes use only the API's own routes: `add` creates the row (and its `--blocked-by` edges), `start` claims it, `done` closes it (`--pr` / `--report` become its proof, `--note` its reason), `reopen` releases a claim, and `block` adds an edge.
+`start` prints the claim's `generation` once, as `(claim <generation>)` and in `--json` `meta.claim`; pass it back in `TASKS_AXI_FLEET_TASKS_CLAIM` to close or release that claim.
+`start` on a row another worker holds a live lease on fails with `CONFLICT`; on this actor's own lease (`TASKS_AXI_FLEET_TASKS_ACTOR`) it is an idempotent `already`.
+The server decides the lane, so an operator's new row lands in `inbox` and reads as held.
+The API has no route to edit, delete or reopen a closed row, or to drop an edge, so `update`, `hold`, `unhold`, `unblock`, `rm`, `mv`, `prune`, `render`, `reopen` of a done row and public follow-ups fail with `UNSUPPORTED` before anything is written.
 
 ## Development
 

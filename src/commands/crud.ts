@@ -11,10 +11,17 @@ import {
 import { takeBody } from "../body.js";
 import { deriveLinks, extractTags } from "../backends/markdown-grammar.js";
 import { PR_URL_EXPECTED } from "../pr-url.js";
-import { renderMutation, stateLabel, taskToJson } from "../confirm.js";
+import {
+  claimGeneration,
+  claimNote,
+  listAfterWrite,
+  renderMutation,
+  stateLabel,
+  taskToJson,
+} from "../confirm.js";
 import { requireCtx, type TasksContext } from "../context.js";
-import { blockedIds, heldTasks } from "../derive.js";
-import { AxiError, notFound } from "../errors.js";
+import { blockedIds, heldTasks, isHoldActive } from "../derive.js";
+import { AxiError, notFound, unsupported } from "../errors.js";
 import { parseFields } from "../fields.js";
 import { formatCountLine } from "../format.js";
 import {
@@ -317,6 +324,7 @@ export async function addCommand(
                 action: "add",
                 id,
                 state: existing.state,
+                held: isHoldActive(existing),
                 globals: context?.suggestionGlobals,
               }),
       });
@@ -337,16 +345,18 @@ export async function addCommand(
   if (priority !== undefined) input.priority = priority;
 
   const task = await store.create(input);
-  const all = (await store.list({})).items;
+  const all = await listAfterWrite(store, task);
   return renderMutation({
     json,
-    confirm: `added ${id}${addAttrs(task)} -> ${stateLabel(task.state)}`,
+    confirm: `added ${id}${addAttrs(task)} -> ${stateLabel(task.state)}${claimNote(task)}`,
     jsonPayload: { ok: true, action: "add", task: taskToJson(task, all) },
     detail: renderTaskDetail(task, all, false, showFullTextHint(task)),
     suggestions: getSuggestions({
       action: "add",
       id,
       state: task.state,
+      held: isHoldActive(task),
+      claim: claimGeneration(task),
       globals: context?.suggestionGlobals,
     }),
   });
@@ -608,6 +618,9 @@ export async function rmCommand(
   const positionals = requirePositionals(args, 1, 1, RM_HELP.split("\n")[0]);
   const id = requireId(positionals[0], "id");
 
+  if (!store.capabilities().remove) {
+    throw unsupported("rm", store.capabilities().backend);
+  }
   if (!(await store.get(id))) {
     throw notFound(id, { globals: context?.suggestionGlobals });
   }

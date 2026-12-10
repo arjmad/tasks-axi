@@ -333,6 +333,8 @@ export class MarkdownStore implements Store {
       backend: "markdown",
       deps: true,
       prune: true,
+      remove: true,
+      claims: false,
       comments: false,
       fullTextSearch: false,
       realtimeSync: false,

@@ -20,6 +20,13 @@ export interface Capabilities {
   backend: string;
   deps: boolean;
   prune: boolean;
+  /** Can it delete a task outright (`rm`, and the source side of `mv`)? */
+  remove: boolean;
+  /**
+   * Is in-flight work owned by a claim the server arbitrates? Then `start` on
+   * an in-flight task asks the backend rather than answering `already`.
+   */
+  claims: boolean;
   comments: boolean;
   fullTextSearch: boolean;
   realtimeSync: boolean;

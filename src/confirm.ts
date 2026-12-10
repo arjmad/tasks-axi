@@ -33,6 +33,43 @@ export function stateLabel(state: State): string {
  * urls/paths, counts), so the line round-trips through TOON without quoting;
  * the `--json` form is the guaranteed-parseable machine signal.
  */
+/**
+ * ` (claim <generation>)` for a task a backend just claimed, else "". A remote
+ * backend returns the generation only once, in the claim's own response, so the
+ * confirmation line carries it. Only a bounded token shape is printed.
+ */
+/** A fresh claim's one-time generation, when the write handed one back. */
+export function claimGeneration(task: Task): string | undefined {
+  const claim = task.meta?.claim as { generation?: unknown } | undefined;
+  const generation = claim?.generation;
+  return typeof generation === "string" &&
+    /^[A-Za-z0-9._-]{1,200}$/.test(generation)
+    ? generation
+    : undefined;
+}
+
+export function claimNote(task: Task): string {
+  const generation = claimGeneration(task);
+  return generation ? ` (claim ${generation})` : "";
+}
+
+/**
+ * The backlog to render a just-written task against. When the write handed
+ * back a one-time claim generation, a failed follow-up read falls back to the
+ * task alone so that generation is still printed; any other failure throws.
+ */
+export async function listAfterWrite(
+  store: { list(query: object): Promise<{ items: Task[] }> },
+  task: Task,
+): Promise<Task[]> {
+  try {
+    return (await store.list({})).items;
+  } catch (err) {
+    if (claimNote(task) === "") throw err;
+    return [task];
+  }
+}
+
 export function renderConfirm(message: string): string {
   return `ok: ${message}`;
 }
@@ -111,6 +148,7 @@ export function taskToJson(task: Task, all?: Task[]): Record<string, unknown> {
   if (task.public_followup) {
     json.public_followup = clonePublicFollowup(task.public_followup);
   }
+  if (task.meta && !task.public_followup) json.meta = { ...task.meta };
   if (all) {
     const blockers = activeBlockers(task, all);
     json.blocked = blockers.length > 0;

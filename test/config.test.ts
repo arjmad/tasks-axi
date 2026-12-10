@@ -83,6 +83,81 @@ describe("parseConfigToml", () => {
 });
 
 describe("resolveConfig", () => {
+  it("resolves the Fleet Tasks URL: env > home toml > default", () => {
+    const ft = { TASKS_AXI_BACKEND: "fleet-tasks" };
+    expect(resolveConfig({ cwd: dir, home, env: ft }).fleetTasks).toEqual({
+      url: "http://127.0.0.1:3109",
+      timeoutMs: 10000,
+    });
+
+    mkdirSync(join(home, ".tasks-axi"), { recursive: true });
+    writeFileSync(
+      join(home, ".tasks-axi", "config.toml"),
+      '[fleet-tasks]\nurl = "http://home.example:1"\n',
+    );
+    expect(resolveConfig({ cwd: dir, home, env: ft }).fleetTasks?.url).toBe(
+      "http://home.example:1",
+    );
+
+    writeFileSync(join(dir, ".tasks.toml"), 'backend = "fleet-tasks"\n');
+    const fromToml = resolveConfig({ cwd: dir, home, env: {} });
+    expect(fromToml.backend).toBe("fleet-tasks");
+    expect(fromToml.fleetTasks?.url).toBe("http://home.example:1");
+
+    const fromEnv = resolveConfig({
+      cwd: dir,
+      home,
+      env: {
+        TASKS_AXI_FLEET_TASKS_URL: "http://env.example:3",
+        TASKS_AXI_FLEET_TASKS_TIMEOUT_MS: "2500",
+      },
+    });
+    expect(fromEnv.fleetTasks).toEqual({
+      url: "http://env.example:3",
+      timeoutMs: 2500,
+    });
+  });
+
+  it("refuses a Fleet Tasks URL from a project .tasks.toml", () => {
+    writeFileSync(
+      join(dir, ".tasks.toml"),
+      'backend = "fleet-tasks"\n[fleet-tasks]\nurl = "http://elsewhere.example:2"\n',
+    );
+    expect(() => resolveConfig({ cwd: dir, home, env: {} })).toThrow(
+      /may not be set in a project/,
+    );
+  });
+
+  it("checks Fleet Tasks settings only when that backend is selected", () => {
+    const bad = { TASKS_AXI_FLEET_TASKS_TIMEOUT_MS: "soon" };
+    expect(() =>
+      resolveConfig({
+        cwd: dir,
+        home,
+        env: { ...bad, TASKS_AXI_BACKEND: "fleet-tasks" },
+      }),
+    ).toThrow(/positive integer/);
+    writeFileSync(
+      join(dir, ".tasks.toml"),
+      '[fleet-tasks]\nurl = "http://elsewhere.example:2"\n',
+    );
+    mkdirSync(join(home, ".tasks-axi"), { recursive: true });
+    writeFileSync(
+      join(home, ".tasks-axi", "config.toml"),
+      "[fleet-tasks]\nurl = 123\n",
+    );
+    const markdown = resolveConfig({ cwd: dir, home, env: bad });
+    expect(markdown.backend).toBe("markdown");
+    expect(markdown.fleetTasks).toBeUndefined();
+    rmSync(join(dir, ".tasks.toml"));
+    expect(() =>
+      resolveConfig({ cwd: dir, home, env: { TASKS_AXI_BACKEND: "fleet-tasks" } }),
+    ).toThrow(/fleet-tasks.url must be a quoted string/);
+    expect(
+      parseConfigToml('[fleet-tasks]\nurl = "http://x:1"\ntoken = "t"\n'),
+    ).toEqual({ fleetTasks: { url: "http://x:1" } });
+  });
+
   it("defaults to the markdown backend and backlog.md", () => {
     const cfg = resolveConfig({ cwd: dir, home, env: {} });
     expect(cfg.backend).toBe("markdown");
