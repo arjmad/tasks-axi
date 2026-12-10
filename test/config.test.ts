@@ -83,6 +83,63 @@ describe("parseConfigToml", () => {
 });
 
 describe("resolveConfig", () => {
+  it("resolves the Fleet Tasks URL: env > home toml > default", () => {
+    expect(resolveConfig({ cwd: dir, home, env: {} }).fleetTasks).toEqual({
+      url: "http://127.0.0.1:3109",
+      timeoutMs: 10000,
+    });
+
+    mkdirSync(join(home, ".tasks-axi"), { recursive: true });
+    writeFileSync(
+      join(home, ".tasks-axi", "config.toml"),
+      '[fleet-tasks]\nurl = "http://home.example:1"\n',
+    );
+    expect(resolveConfig({ cwd: dir, home, env: {} }).fleetTasks.url).toBe(
+      "http://home.example:1",
+    );
+
+    writeFileSync(join(dir, ".tasks.toml"), 'backend = "fleet-tasks"\n');
+    const fromToml = resolveConfig({ cwd: dir, home, env: {} });
+    expect(fromToml.backend).toBe("fleet-tasks");
+    expect(fromToml.fleetTasks.url).toBe("http://home.example:1");
+
+    const fromEnv = resolveConfig({
+      cwd: dir,
+      home,
+      env: {
+        TASKS_AXI_FLEET_TASKS_URL: "http://env.example:3",
+        TASKS_AXI_FLEET_TASKS_TIMEOUT_MS: "2500",
+      },
+    });
+    expect(fromEnv.fleetTasks).toEqual({
+      url: "http://env.example:3",
+      timeoutMs: 2500,
+    });
+  });
+
+  it("refuses a Fleet Tasks URL from a project .tasks.toml", () => {
+    writeFileSync(
+      join(dir, ".tasks.toml"),
+      '[fleet-tasks]\nurl = "http://elsewhere.example:2"\n',
+    );
+    expect(() => resolveConfig({ cwd: dir, home, env: {} })).toThrow(
+      /may not be set in a project/,
+    );
+  });
+
+  it("rejects a bad Fleet Tasks timeout and ignores token keys in toml", () => {
+    expect(() =>
+      resolveConfig({
+        cwd: dir,
+        home,
+        env: { TASKS_AXI_FLEET_TASKS_TIMEOUT_MS: "soon" },
+      }),
+    ).toThrow(/positive integer/);
+    expect(
+      parseConfigToml('[fleet-tasks]\nurl = "http://x:1"\ntoken = "t"\n'),
+    ).toEqual({ fleetTasks: { url: "http://x:1" } });
+  });
+
   it("defaults to the markdown backend and backlog.md", () => {
     const cfg = resolveConfig({ cwd: dir, home, env: {} });
     expect(cfg.backend).toBe("markdown");

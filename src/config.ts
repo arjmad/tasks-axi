@@ -1,6 +1,10 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import {
+  DEFAULT_FLEET_TASKS_TIMEOUT_MS,
+  DEFAULT_FLEET_TASKS_URL,
+} from "./backends/fleet-tasks.js";
 import { readFileSafe } from "./backends/lock.js";
 import { AxiError } from "./errors.js";
 
@@ -12,8 +16,10 @@ import { AxiError } from "./errors.js";
  *   ~/.tasks-axi/config.toml > defaults (markdown, first existing
  *   backlog.md/data/backlog.md, otherwise backlog.md).
  *
- * P1 ships only the markdown backend; the Store seam keeps sqlite/remote
- * additions invisible to the CLI layer.
+ * Backends: `markdown` (the default) and `fleet-tasks` (a Fleet Tasks HTTP
+ * API; URL from TASKS_AXI_FLEET_TASKS_URL > `[fleet-tasks] url` in the home
+ * config > default; a project .tasks.toml may not set it).
+ * The Store seam keeps backends invisible to the CLI layer.
  */
 
 export interface ResolvedConfig {
@@ -23,6 +29,8 @@ export interface ResolvedConfig {
   /** Optional archive path for pruned tasks (resolved to an absolute path). */
   archivePath?: string;
   doneKeep: number;
+  /** Fleet Tasks connection settings (used by the fleet-tasks backend). */
+  fleetTasks: { url: string; timeoutMs: number };
 }
 
 export interface ConfigOverrides {
@@ -40,15 +48,19 @@ interface TomlConfig {
     archive?: string;
     done_keep?: number;
   };
+  fleetTasks?: {
+    url?: string;
+  };
 }
 
 const DEFAULT_KEEP = 10;
 const PATH_CANDIDATES = ["backlog.md", "data/backlog.md"];
-type ConfigTable = "root" | "markdown" | "unsupported";
+type ConfigTable = "root" | "markdown" | "fleet-tasks" | "unsupported";
 
 /**
  * Minimal TOML reader for the tiny config surface we need: a top-level
- * `backend` key and a `[markdown]` table with `path` / `archive` / `done_keep`.
+ * `backend` key, a `[markdown]` table with `path` / `archive` / `done_keep`,
+ * and a `[fleet-tasks]` table with `url`.
  * `archive` points at the file that receives pruned tasks.
  * Intentionally not a general TOML parser.
  */
@@ -62,7 +74,9 @@ export function parseConfigToml(src: string): TomlConfig {
 
     const section = line.match(/^\[([^\]]+)\]$/);
     if (section) {
-      table = section[1].trim() === "markdown" ? "markdown" : "unsupported";
+      const name = section[1].trim();
+      table =
+        name === "markdown" || name === "fleet-tasks" ? name : "unsupported";
       continue;
     }
 
@@ -83,6 +97,10 @@ export function parseConfigToml(src: string): TomlConfig {
 
     if (table === "root") {
       config.backend = requireTomlString(value, source);
+      continue;
+    }
+    if (table === "fleet-tasks") {
+      config.fleetTasks = { url: requireTomlString(value, source) };
       continue;
     }
     config.markdown ??= {};
@@ -126,6 +144,7 @@ function configKeySource(
   key: string,
 ): string | undefined {
   if (table === "root" && key === "backend") return "backend";
+  if (table === "fleet-tasks" && key === "url") return "fleet-tasks.url";
   if (
     table === "markdown" &&
     (key === "path" || key === "archive" || key === "done_keep")
@@ -200,6 +219,31 @@ function validateDoneKeep(value: number): number {
   return value;
 }
 
+function validateUrlValue(
+  value: string | undefined,
+  source: string,
+): string | undefined {
+  if (value === undefined) return undefined;
+  if (value.trim() === "") {
+    throw new AxiError(`${source} must not be empty`, "VALIDATION_ERROR", [
+      `Set it to a Fleet Tasks base URL such as ${DEFAULT_FLEET_TASKS_URL}, or remove it`,
+    ]);
+  }
+  return value.trim();
+}
+
+function resolveTimeout(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === "") return DEFAULT_FLEET_TASKS_TIMEOUT_MS;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new AxiError(
+      "TASKS_AXI_FLEET_TASKS_TIMEOUT_MS must be a positive integer (milliseconds)",
+      "VALIDATION_ERROR",
+    );
+  }
+  return value;
+}
+
 export function resolveConfig(overrides: ConfigOverrides = {}): ResolvedConfig {
   const env = overrides.env ?? process.env;
   const cwd = overrides.cwd ?? process.cwd();
@@ -240,7 +284,29 @@ export function resolveConfig(overrides: ConfigOverrides = {}): ResolvedConfig {
       DEFAULT_KEEP,
   );
 
-  const config: ResolvedConfig = { backend, path, doneKeep };
+  // The URL decides where the bearer token goes, so a project .tasks.toml (which
+  // any cloned repository can carry) may not choose it.
+  if (projectToml.fleetTasks?.url !== undefined) {
+    throw new AxiError(
+      "fleet-tasks.url may not be set in a project .tasks.toml",
+      "VALIDATION_ERROR",
+      [
+        "Set it in ~/.tasks-axi/config.toml or TASKS_AXI_FLEET_TASKS_URL instead",
+      ],
+    );
+  }
+  const fleetTasksUrl =
+    validateUrlValue(env.TASKS_AXI_FLEET_TASKS_URL, "TASKS_AXI_FLEET_TASKS_URL") ??
+    validateUrlValue(homeToml.fleetTasks?.url, "fleet-tasks.url") ??
+    DEFAULT_FLEET_TASKS_URL;
+  const timeoutMs = resolveTimeout(env.TASKS_AXI_FLEET_TASKS_TIMEOUT_MS);
+
+  const config: ResolvedConfig = {
+    backend,
+    path,
+    doneKeep,
+    fleetTasks: { url: fleetTasksUrl, timeoutMs },
+  };
   if (archive) {
     config.archivePath = isAbsolute(archive) ? archive : resolve(cwd, archive);
   }

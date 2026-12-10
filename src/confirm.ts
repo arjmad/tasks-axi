@@ -111,6 +111,7 @@ export function taskToJson(task: Task, all?: Task[]): Record<string, unknown> {
   if (task.public_followup) {
     json.public_followup = clonePublicFollowup(task.public_followup);
   }
+  if (task.meta && !task.public_followup) json.meta = { ...task.meta };
   if (all) {
     const blockers = activeBlockers(task, all);
     json.blocked = blockers.length > 0;

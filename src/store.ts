@@ -20,6 +20,8 @@ export interface Capabilities {
   backend: string;
   deps: boolean;
   prune: boolean;
+  /** Can it delete a task outright (`rm`, and the source side of `mv`)? */
+  remove: boolean;
   comments: boolean;
   fullTextSearch: boolean;
   realtimeSync: boolean;

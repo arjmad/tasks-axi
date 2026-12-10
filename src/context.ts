@@ -1,3 +1,7 @@
+import {
+  FLEET_TASKS_BACKEND,
+  FleetTasksStore,
+} from "./backends/fleet-tasks.js";
 import { MarkdownStore } from "./backends/markdown.js";
 import { type ConfigOverrides, type ResolvedConfig, resolveConfig } from "./config.js";
 import { AxiError } from "./errors.js";
@@ -6,8 +10,8 @@ import type { SuggestionGlobals } from "./suggestions.js";
 
 /**
  * The resolved CLI context: the active backend Store plus the config that
- * selected it. The command layer only ever talks to `Store`, so swapping in
- * sqlite/remote backends (P2/P3) never touches arg parsing or rendering.
+ * selected it. The command layer only ever talks to `Store`, so swapping
+ * backends never touches arg parsing or rendering.
  */
 export interface TasksContext {
   store: Store;
@@ -20,24 +24,43 @@ export function resolveTasksContext(
   suggestionGlobals?: SuggestionGlobals,
 ): TasksContext {
   const config = resolveConfig(overrides);
-
-  if (config.backend !== "markdown") {
-    throw new AxiError(
-      `Unsupported backend "${config.backend}" — P1 ships the markdown backend only`,
-      "UNSUPPORTED",
-      ['Set `backend = "markdown"` in .tasks.toml, or omit --backend'],
-    );
-  }
-
-  const store = new MarkdownStore({
-    path: config.path,
-    ...(config.archivePath ? { archivePath: config.archivePath } : {}),
-  });
+  const store = createStore(config, overrides.env ?? process.env);
   return {
     store,
     config,
     ...(suggestionGlobals ? { suggestionGlobals } : {}),
   };
+}
+
+function createStore(config: ResolvedConfig, env: NodeJS.ProcessEnv): Store {
+  if (config.backend === "markdown") {
+    return new MarkdownStore({
+      path: config.path,
+      ...(config.archivePath ? { archivePath: config.archivePath } : {}),
+    });
+  }
+  if (config.backend === FLEET_TASKS_BACKEND) {
+    // Credentials and the claim generation come from the environment only,
+    // never from a project .tasks.toml a cloned repository could carry.
+    return new FleetTasksStore({
+      url: config.fleetTasks.url,
+      timeoutMs: config.fleetTasks.timeoutMs,
+      ...optionalEnv("token", env.TASKS_AXI_FLEET_TASKS_TOKEN),
+      ...optionalEnv("actor", env.TASKS_AXI_FLEET_TASKS_ACTOR),
+      ...optionalEnv("claim", env.TASKS_AXI_FLEET_TASKS_CLAIM),
+    });
+  }
+  throw new AxiError(`Unsupported backend "${config.backend}"`, "UNSUPPORTED", [
+    'Use `--backend markdown` (the default) or `--backend fleet-tasks`',
+  ]);
+}
+
+function optionalEnv<K extends string>(
+  key: K,
+  value: string | undefined,
+): Partial<Record<K, string>> {
+  const trimmed = value?.trim();
+  return trimmed ? ({ [key]: trimmed } as Record<K, string>) : {};
 }
 
 /** Narrow an optional context to a present one (the resolver always sets it). */

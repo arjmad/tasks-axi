@@ -19,7 +19,7 @@ import {
   readyPublicFollowups,
   readyTasks,
 } from "../derive.js";
-import { AxiError, notFound } from "../errors.js";
+import { AxiError, notFound, unsupported } from "../errors.js";
 import { formatCountLine } from "../format.js";
 import { validateDependencyId } from "../id.js";
 import type {
@@ -705,6 +705,10 @@ export async function mvCommand(
       "--to resolves to the current backlog",
       "VALIDATION_ERROR",
     );
+  }
+
+  if (!store.capabilities().remove) {
+    throw unsupported("mv", store.capabilities().backend);
   }
 
   const tasks: Task[] = [];
