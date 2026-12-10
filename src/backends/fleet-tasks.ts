@@ -365,8 +365,11 @@ interface HoldPlacement {
   lane: "captain" | "parked" | "scheduled";
   wake_at?: string;
   owner?: "arjun";
-  /** The options_json keys the hold sets; a null hold_kind leaves none. */
-  options: { note: string; hold_kind: HoldKind | null };
+  /**
+   * The options_json keys the hold sets; a null hold_kind leaves none. A
+   * captain hold's reason is its question, so it also sets ask.
+   */
+  options: { note: string; hold_kind: HoldKind | null; ask?: string };
 }
 
 function holdPlacement(hold: Hold): HoldPlacement {
@@ -376,16 +379,16 @@ function holdPlacement(hold: Hold): HoldPlacement {
   };
   let placement: HoldPlacement;
   if (hold.kind === "captain") {
+    options.ask = hold.reason;
     placement = {
       lane: hold.until ? "scheduled" : "captain",
       owner: "arjun",
       options,
     };
   } else {
-    if (hold.kind && hold.kind !== "parked" && hold.kind !== "future") {
-      options.hold_kind = hold.kind;
-    }
-    if (!hold.until && hold.kind === "future") options.hold_kind = "future";
+    // The lane implies future (scheduled) or parked; store any other kind.
+    const laneKind = hold.until ? "future" : "parked";
+    if (hold.kind && hold.kind !== laneKind) options.hold_kind = hold.kind;
     placement = { lane: hold.until ? "scheduled" : "parked", options };
   }
   // Local midnight, so the row wakes on the date the caller named.
@@ -406,8 +409,36 @@ function optionsWithHold(
   if (hold) {
     next.note = hold.note;
     if (hold.hold_kind) next.hold_kind = hold.hold_kind;
+    if (hold.ask !== undefined) next.ask = hold.ask;
   }
   return Object.keys(next).length > 0 ? next : null;
+}
+
+/**
+ * options_json as an edit sends it: wake_lane is the server's (it stamps and
+ * clears it on lane moves, and keeps it through an edit that does not name
+ * it), so an edit never names it.
+ */
+function withoutWakeLane(
+  options: Record<string, unknown> | null | undefined,
+): Record<string, unknown> | null {
+  if (!options || typeof options !== "object") return options ?? null;
+  const next = { ...options };
+  delete next.wake_lane;
+  return Object.keys(next).length > 0 ? next : null;
+}
+
+/** JSON text with object keys sorted, so a jsonb read's key order is no change. */
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(value ?? null, (_key, v: unknown) =>
+    v && typeof v === "object" && !Array.isArray(v)
+      ? Object.fromEntries(
+          Object.entries(v as Record<string, unknown>).sort(([a], [b]) =>
+            a < b ? -1 : a > b ? 1 : 0,
+          ),
+        )
+      : v,
+  );
 }
 
 /** Build the POST /api/tasks body for a tasks-axi create. */
@@ -895,8 +926,16 @@ export class FleetTasksStore implements Store {
           [`Editable: ${META_EDITS.join(", ")}`],
         );
       }
-      if (JSON.stringify(value ?? null) !== JSON.stringify(row[key] ?? null)) {
-        edit[key] = value;
+      const sent =
+        key === "options_json"
+          ? withoutWakeLane(value as Record<string, unknown> | null)
+          : value;
+      const stored =
+        key === "options_json"
+          ? withoutWakeLane(row.options_json)
+          : row[key as keyof FtRow];
+      if (canonicalJson(sent) !== canonicalJson(stored)) {
+        edit[key] = sent;
         changed.add("meta");
       }
     }
@@ -915,10 +954,12 @@ export class FleetTasksStore implements Store {
             | undefined,
           placement?.options ?? null,
         );
+        const sent = withoutWakeLane(options);
         if (
-          JSON.stringify(options) !== JSON.stringify(row.options_json ?? null)
+          canonicalJson(sent) !==
+          canonicalJson(withoutWakeLane(row.options_json))
         ) {
-          edit.options_json = options;
+          edit.options_json = sent;
         }
         if (placement?.owner && row.owner !== placement.owner) {
           edit.owner = placement.owner;

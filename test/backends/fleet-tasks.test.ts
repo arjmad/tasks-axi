@@ -260,7 +260,20 @@ class StubFleetTasks {
           "only captain or superuser authority may edit a task row",
         );
       }
-      const edit = body ?? {};
+      const edit = { ...(body ?? {}) };
+      // Apps keeps its own wake_lane through an edit that does not name it.
+      const curOpts = row.options_json;
+      if (
+        "options_json" in edit &&
+        curOpts &&
+        "wake_lane" in curOpts &&
+        !(edit.options_json && "wake_lane" in (edit.options_json as object))
+      ) {
+        edit.options_json = {
+          ...((edit.options_json as object) ?? {}),
+          wake_lane: curOpts.wake_lane,
+        };
+      }
       for (const key of [
         "title",
         "body",
@@ -332,6 +345,16 @@ class StubFleetTasks {
         if (input.wake_at) row.wake_at = String(input.wake_at);
       }
       if (lane === "captain") row.owner = "arjun";
+      // Apps clears its wake_lane stamp when a row reaches ready.
+      if (
+        lane === "ready" &&
+        row.options_json &&
+        "wake_lane" in row.options_json
+      ) {
+        const { wake_lane: _cleared, ...rest } = row.options_json;
+        void _cleared;
+        row.options_json = Object.keys(rest).length > 0 ? rest : null;
+      }
       row.lane = lane;
       return send(200, { task: row });
     }
@@ -867,7 +890,7 @@ describe("fleet-tasks writes", () => {
     ).toMatchObject({
       owner: "arjun",
       lane: "captain",
-      options_json: { note: "his call" },
+      options_json: { note: "his call", ask: "his call" },
     });
     expect(
       taskInputToRow({
@@ -1306,7 +1329,7 @@ describe("fleet-tasks edits and holds", () => {
     expect(edits).toEqual([
       { options_json: { ask: "kept", note: "wait for B" } },
       { options_json: { note: "vendor", hold_kind: "external" } },
-      { options_json: { note: "his call" }, owner: "arjun" },
+      { options_json: { note: "his call", ask: "his call" }, owner: "arjun" },
     ]);
     const store = ctxFor().store;
     // The new note, not the leftover question, is the hold's reason.
@@ -1333,9 +1356,21 @@ describe("fleet-tasks edits and holds", () => {
       options_json: { note: "wait", hold_kind: "load" },
     });
     stub.row({ id: "n-1", lane: "inbox", kind: "noticed" });
+    // A triaged row parked out of inbox carries Apps' wake_lane stamp.
+    stub.row({
+      id: "w-1",
+      lane: "parked",
+      options_json: { note: "later", wake_lane: "inbox" },
+    });
     await unholdCommand(["a-1"], ctxFor());
     await unholdCommand(["n-1"], ctxFor());
+    await unholdCommand(["w-1"], ctxFor());
     expect(stub.rows.get("a-1")).toMatchObject({
+      lane: "ready",
+      options_json: null,
+    });
+    // The edit after the move must not put back the stamp Apps cleared.
+    expect(stub.rows.get("w-1")).toMatchObject({
       lane: "ready",
       options_json: null,
     });
@@ -1343,7 +1378,42 @@ describe("fleet-tasks edits and holds", () => {
     expect(stub.writes().map((r) => r.body)).toEqual([
       { lane: "ready", expected_lane: "parked", reason: "unhold" },
       { lane: "ready", expected_lane: "inbox", reason: "unhold" },
+      { lane: "ready", expected_lane: "parked", reason: "unhold" },
     ]);
+  });
+
+  it("keeps a dated parked hold parked, and an undated future hold future", async () => {
+    stub.role = "superuser";
+    stub.row({ id: "p-1" });
+    stub.row({ id: "f-1" });
+    await holdCommand(
+      ["p-1", "--reason", "r", "--kind", "parked", "--until", "2026-12-20"],
+      ctxFor(),
+    );
+    await holdCommand(["f-1", "--reason", "r", "--kind", "future"], ctxFor());
+    const store = ctxFor().store;
+    expect((await store.get("p-1"))?.hold?.kind).toBe("parked");
+    expect((await store.get("f-1"))?.hold?.kind).toBe("future");
+  });
+
+  it("sees no change in options_json whose keys come back reordered", async () => {
+    stub.role = "superuser";
+    stub.row({
+      id: "o-1",
+      lane: "captain",
+      kind: "captain",
+      owner: "arjun",
+      options_json: { options: ["A", "B"], ask: "A or B?" },
+    });
+    await updateCommand(
+      ["o-1", "--meta", 'options_json={"ask":"A or B?","options":["A","B"]}'],
+      ctxFor(),
+    );
+    expect(
+      stub.requests.filter(
+        (r) => r.method === "POST" && r.url.endsWith("/edit"),
+      ),
+    ).toEqual([]);
   });
 
   it("refuses to hold or unhold a captain call, before any write", async () => {
@@ -1402,10 +1472,14 @@ describe("fleet-tasks edits and holds", () => {
     const edits = stub.requests.filter(
       (r) => r.method === "POST" && r.url.endsWith("/edit"),
     );
+    // A captain call's reason is its question, so the new reason replaces it.
     expect(edits.map((r) => r.body)).toEqual([
-      { options_json: { ask: "A or B?", note: "new reason" } },
+      { options_json: { ask: "new reason", note: "new reason" } },
     ]);
     expect(stub.rows.get("call-1")?.lane).toBe("captain");
+    expect((await ctxFor().store.get("call-1"))?.hold?.reason).toBe(
+      "new reason",
+    );
   });
 
   it("refuses to hold a row in flight", async () => {
