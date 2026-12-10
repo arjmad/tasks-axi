@@ -18,7 +18,7 @@ import type {
 import { HOLD_KINDS } from "../model.js";
 import type { PublicFollowupMutation } from "../public-followup.js";
 import { PR_URL_EXPECTED } from "../pr-url.js";
-import type { Capabilities, Store } from "../store.js";
+import type { Capabilities, CaptainAnswer, Store } from "../store.js";
 import { deriveLinks } from "./markdown-grammar.js";
 
 /**
@@ -45,8 +45,8 @@ import { deriveLinks } from "./markdown-grammar.js";
  * The lane and the other Fleet Tasks columns ride in `meta`, verbatim.
  *
  * Writes use only the routes the API exposes: create, claim (start), done,
- * release (in flight back to queued), add-dependency, the row edit (PATCH
- * /api/tasks/:id) behind `update`, and the lane move behind `hold` and
+ * release (in flight back to queued), add-dependency, the row edit (POST
+ * /api/tasks/:id/edit) behind `update`, and the lane move behind `hold` and
  * `unhold`. The server's role decides which of them a token may use: the
  * edit and the lane move need a role above operator. A captain call's hold
  * changes only through its answer route, which needs his words, so `hold`
@@ -177,7 +177,7 @@ const META_INPUTS = [
   "options_json",
 ] as const;
 
-/** Columns the row edit (PATCH /api/tasks/:id) takes through `update --meta`. */
+/** Columns the row edit (POST /api/tasks/:id/edit) takes through `update --meta`. */
 const META_EDITS = [
   "owner",
   "due_at",
@@ -544,7 +544,50 @@ export class FleetTasksStore implements Store {
       publicFollowups: false,
       createMeta: META_INPUTS,
       updateMeta: META_EDITS,
+      answers: true,
     };
+  }
+
+  /**
+   * Relay a captain call's answer through POST /api/tasks/:id/answer, with
+   * his quoted words as `captain_words` (the store refuses an answer without
+   * them from any role but captain). `close` closes the row, `release` puts it
+   * back in ready as fleet work, and `defer` schedules it to come back to him
+   * at local midnight on `until`.
+   */
+  async answer(id: string, answer: CaptainAnswer): Promise<Task> {
+    const current = await this.requireShow(id);
+    if (CLOSED_LANES.has(current.task.lane)) {
+      throw new AxiError(
+        `Task "${id}" is already ${current.task.lane}`,
+        "CONFLICT",
+      );
+    }
+    if (!isCaptainRow(current.task)) {
+      throw new AxiError(
+        `Task "${id}" is not a captain call`,
+        "VALIDATION_ERROR",
+        [
+          `Close it with \`tasks-axi done ${id}\` or lift its hold with \`tasks-axi unhold ${id}\``,
+        ],
+      );
+    }
+    const payload: Record<string, unknown> = {
+      decision: answer.decision,
+      captain_words: answer.words,
+      action: answer.action,
+    };
+    if (answer.action === "defer") {
+      if (!answer.until) {
+        throw new AxiError(
+          "a deferred answer needs its date",
+          "VALIDATION_ERROR",
+        );
+      }
+      payload.wake_at = new Date(`${answer.until}T00:00:00`).toISOString();
+    }
+    await this.request("POST", this.taskPath(id, "answer"), payload);
+    return this.toTask(await this.requireShow(id));
   }
 
   // -------------------------------------------------------------------------
@@ -552,7 +595,7 @@ export class FleetTasksStore implements Store {
   // -------------------------------------------------------------------------
 
   private async request<T>(
-    method: "GET" | "POST" | "PATCH",
+    method: "GET" | "POST",
     path: string,
     payload?: unknown,
   ): Promise<T> {
@@ -895,7 +938,7 @@ export class FleetTasksStore implements Store {
       await this.request("POST", this.taskPath(id, "lane"), move);
     }
     if (Object.keys(edit).length > 0) {
-      await this.request("PATCH", this.taskPath(id), edit);
+      await this.request("POST", this.taskPath(id, "edit"), edit);
     }
     if (changed.size === 0) return { task, changed: [] };
     return {
@@ -928,7 +971,9 @@ export class FleetTasksStore implements Store {
       throw new AxiError(
         `Task "${row.id}" is a captain call; its hold changes only through his answer, with his words`,
         "UNSUPPORTED",
-        [`Record his answer with POST /api/tasks/${row.id}/answer`],
+        [
+          `Relay his answer with \`tasks-axi answer ${row.id} --words-file <his words> --decision <text> [--release | --until YYYY-MM-DD]\``,
+        ],
       );
     }
     if (task.state === "in_flight") {
@@ -991,7 +1036,9 @@ export class FleetTasksStore implements Store {
         throw new AxiError(
           `Task "${id}" is a captain call; it closes only through his answer, with his words`,
           "UNSUPPORTED",
-          [`Record his answer with POST /api/tasks/${id}/answer`],
+          [
+            `Relay his answer with \`tasks-axi answer ${id} --words-file <his words> --decision <text>\``,
+          ],
         );
       }
       const proof: Record<string, string> = {};

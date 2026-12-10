@@ -371,7 +371,7 @@ function parseHoldKind(value: string | undefined): HoldKind | undefined {
   return checked as HoldKind;
 }
 
-function parseDateFlag(
+export function parseDateFlag(
   flag: string,
   value: string | undefined,
 ): string | undefined {

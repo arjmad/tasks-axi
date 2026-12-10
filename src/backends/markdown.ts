@@ -343,6 +343,7 @@ export class MarkdownStore implements Store {
       publicFollowups: true,
       createMeta: [],
       updateMeta: [],
+      answers: false,
     };
   }
 

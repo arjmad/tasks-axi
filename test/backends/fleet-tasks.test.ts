@@ -4,7 +4,10 @@ import {
   type Server,
   type ServerResponse,
 } from "node:http";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   FleetTasksStore,
@@ -18,6 +21,7 @@ import {
   showCommand,
   updateCommand,
 } from "../../src/commands/crud.js";
+import { answerCommand } from "../../src/commands/answer.js";
 import { publicFollowupCommand } from "../../src/commands/public-followup.js";
 import {
   doneCommand,
@@ -248,9 +252,13 @@ class StubFleetTasks {
       });
     }
 
-    if (req.method === "PATCH" && parts.length === 3) {
+    if (req.method === "POST" && parts.length === 4 && parts[3] === "edit") {
       if (this.role !== "superuser") {
-        return fail(403, "superuser_only", "only superuser may edit a row");
+        return fail(
+          403,
+          "edit_role",
+          "only captain or superuser authority may edit a task row",
+        );
       }
       const edit = body ?? {};
       for (const key of [
@@ -273,6 +281,39 @@ class StubFleetTasks {
 
     const action = parts[3];
     const input = body ?? {};
+    if (action === "answer") {
+      if (this.role !== "superuser") {
+        return fail(
+          403,
+          "captain_only",
+          "only captain authority may answer a captain call",
+        );
+      }
+      if (
+        typeof input.captain_words !== "string" ||
+        !input.captain_words.trim()
+      ) {
+        return fail(400, "captain_words_required", "captain_words required");
+      }
+      const answer = String(input.action ?? "close");
+      if (answer === "defer") {
+        row.lane = "scheduled";
+        row.owner = "arjun";
+        row.wake_at = String(input.wake_at);
+      } else if (answer === "release") {
+        row.lane = "ready";
+        row.owner = "fleet";
+        if (row.kind === "captain") row.kind = "task";
+      } else {
+        row.lane = "done";
+        row.closed_at = localNoon("2026-12-10");
+      }
+      row.proof_json = {
+        captain_decision: input.decision,
+        captain_words: input.captain_words,
+      };
+      return send(200, { task: row });
+    }
     if (action === "lane") {
       if (this.role !== "superuser") {
         return fail(
@@ -398,8 +439,11 @@ class StubFleetTasks {
     return claim;
   }
 
+  /** Every write but a row edit (POST /:id/edit), which tests read apart. */
   writes(): Recorded[] {
-    return this.requests.filter((r) => r.method === "POST");
+    return this.requests.filter(
+      (r) => r.method === "POST" && !r.url.endsWith("/edit"),
+    );
   }
 }
 
@@ -1159,7 +1203,7 @@ describe("fleet-tasks edits and holds", () => {
     expect(stub.rows.get("a-1")?.lane).toBe("ready");
   });
 
-  it("edits fields and columns through PATCH", async () => {
+  it("edits fields and columns through the edit route", async () => {
     stub.role = "superuser";
     const seeded = stub.row({ id: "a-1", body: "old", priority: "p2" });
     (seeded as unknown as Record<string, unknown>).batch_tag = "b1";
@@ -1186,8 +1230,10 @@ describe("fleet-tasks edits and holds", () => {
         ctxFor(),
       ),
     ) as { changed: string[]; task: { title: string; body: string } };
-    const [edit] = stub.requests.filter((r) => r.method === "PATCH");
-    expect(edit.url).toBe("/api/tasks/a-1");
+    const [edit] = stub.requests.filter(
+      (r) => r.method === "POST" && r.url.endsWith("/edit"),
+    );
+    expect(edit.url).toBe("/api/tasks/a-1/edit");
     expect(edit.body).toEqual({
       title: "renamed",
       body: "Owner: fleet",
@@ -1255,7 +1301,7 @@ describe("fleet-tasks edits and holds", () => {
       ],
     ]);
     const edits = stub.requests
-      .filter((r) => r.method === "PATCH")
+      .filter((r) => r.method === "POST" && r.url.endsWith("/edit"))
       .map((r) => r.body);
     expect(edits).toEqual([
       { options_json: { ask: "kept", note: "wait for B" } },
@@ -1353,7 +1399,9 @@ describe("fleet-tasks edits and holds", () => {
       ctxFor(),
     );
     expect(stub.writes()).toEqual([]);
-    const edits = stub.requests.filter((r) => r.method === "PATCH");
+    const edits = stub.requests.filter(
+      (r) => r.method === "POST" && r.url.endsWith("/edit"),
+    );
     expect(edits.map((r) => r.body)).toEqual([
       { options_json: { ask: "A or B?", note: "new reason" } },
     ]);
@@ -1372,6 +1420,126 @@ describe("fleet-tasks edits and holds", () => {
     await expect(
       holdCommand(["a-1", "--reason", "x", "--kind", "parked"], ctxFor()),
     ).rejects.toMatchObject({ code: "CONFLICT" });
+  });
+});
+
+describe("fleet-tasks captain answers", () => {
+  let dir: string;
+  let words: string;
+  beforeEach(() => {
+    stub.role = "superuser";
+    dir = mkdtempSync(join(tmpdir(), "tasks-axi-answer-"));
+    words = join(dir, "words.txt");
+    writeFileSync(words, "Yes, ship it.\n");
+  });
+  const answers = () => stub.requests.filter((r) => r.url.endsWith("/answer"));
+
+  it("closes a captain call with his words and the decision", async () => {
+    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
+    const out = JSON.parse(
+      await answerCommand(
+        ["c-1", "--words-file", words, "--decision", "Ship", "--json"],
+        ctxFor(),
+      ),
+    ) as { answer: string; task: { state: string } };
+    expect(out.answer).toBe("close");
+    expect(out.task.state).toBe("done");
+    expect(answers().map((r) => r.body)).toEqual([
+      { decision: "Ship", captain_words: "Yes, ship it.", action: "close" },
+    ]);
+  });
+
+  it("releases and defers through the answer route", async () => {
+    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
+    stub.row({ id: "c-2", lane: "captain", kind: "captain", owner: "arjun" });
+    await answerCommand(
+      ["c-1", "--words-file", words, "--decision", "Fleet", "--release"],
+      ctxFor(),
+    );
+    await answerCommand(
+      [
+        "c-2",
+        "--words-file",
+        words,
+        "--decision",
+        "Later",
+        "--until",
+        "2026-12-20",
+      ],
+      ctxFor(),
+    );
+    const [release, defer] = answers();
+    expect(release.body).toMatchObject({ action: "release" });
+    expect(defer.body).toMatchObject({
+      action: "defer",
+      wake_at: new Date("2026-12-20T00:00:00").toISOString(),
+    });
+    expect(stub.rows.get("c-1")?.lane).toBe("ready");
+    expect(stub.rows.get("c-2")?.lane).toBe("scheduled");
+  });
+
+  it("answers a deferred call that left the captain lane", async () => {
+    stub.row({
+      id: "c-1",
+      lane: "scheduled",
+      kind: "task",
+      owner: "arjun",
+      wake_at: localNoon("2026-12-20"),
+    });
+    await answerCommand(
+      ["c-1", "--words-file", words, "--decision", "Drop it"],
+      ctxFor(),
+    );
+    expect(stub.rows.get("c-1")?.lane).toBe("done");
+  });
+
+  it("refuses an answer without his words, before any write", async () => {
+    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
+    const empty = join(dir, "empty.txt");
+    writeFileSync(empty, "  \n");
+    await expect(
+      answerCommand(
+        ["c-1", "--words-file", empty, "--decision", "Ship"],
+        ctxFor(),
+      ),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    await expect(
+      answerCommand(["c-1", "--decision", "Ship"], ctxFor()),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    await expect(
+      answerCommand(["c-1", "--words-file", words], ctxFor()),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    expect(answers()).toEqual([]);
+  });
+
+  it("refuses a row that is not a captain call, or is closed", async () => {
+    stub.row({ id: "t-1" });
+    stub.row({ id: "c-9", lane: "done", kind: "captain", owner: "arjun" });
+    await expect(
+      answerCommand(
+        ["t-1", "--words-file", words, "--decision", "x"],
+        ctxFor(),
+      ),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    await expect(
+      answerCommand(
+        ["c-9", "--words-file", words, "--decision", "x"],
+        ctxFor(),
+      ),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(answers()).toEqual([]);
+  });
+
+  it("keeps done and unhold refused on a captain call, naming answer", async () => {
+    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
+    await expect(doneCommand(["c-1"], ctxFor())).rejects.toMatchObject({
+      code: "UNSUPPORTED",
+      suggestions: [expect.stringContaining("tasks-axi answer c-1")],
+    });
+    await expect(unholdCommand(["c-1"], ctxFor())).rejects.toMatchObject({
+      code: "UNSUPPORTED",
+      suggestions: [expect.stringContaining("tasks-axi answer c-1")],
+    });
   });
 });
 
