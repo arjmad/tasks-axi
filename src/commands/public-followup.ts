@@ -14,7 +14,7 @@ import {
   publicFollowupsByDeliveryState,
   readyPublicFollowups,
 } from "../derive.js";
-import { AxiError, notFound } from "../errors.js";
+import { AxiError, notFound, unsupported } from "../errors.js";
 import { formatCountLine } from "../format.js";
 import type { Task } from "../model.js";
 import {
@@ -104,6 +104,17 @@ export async function publicFollowupCommand(
   context?: TasksContext,
 ): Promise<string> {
   const [command, ...args] = rawArgs;
+  if (
+    context &&
+    command !== undefined &&
+    command in SUBCOMMAND_HELP &&
+    !context.store.capabilities().publicFollowups
+  ) {
+    throw unsupported(
+      "public follow-ups",
+      context.store.capabilities().backend,
+    );
+  }
   switch (command) {
     case "add":
       return publicFollowupAdd(args, context);

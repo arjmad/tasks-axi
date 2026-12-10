@@ -84,7 +84,8 @@ describe("parseConfigToml", () => {
 
 describe("resolveConfig", () => {
   it("resolves the Fleet Tasks URL: env > home toml > default", () => {
-    expect(resolveConfig({ cwd: dir, home, env: {} }).fleetTasks).toEqual({
+    const ft = { TASKS_AXI_BACKEND: "fleet-tasks" };
+    expect(resolveConfig({ cwd: dir, home, env: ft }).fleetTasks).toEqual({
       url: "http://127.0.0.1:3109",
       timeoutMs: 10000,
     });
@@ -94,14 +95,14 @@ describe("resolveConfig", () => {
       join(home, ".tasks-axi", "config.toml"),
       '[fleet-tasks]\nurl = "http://home.example:1"\n',
     );
-    expect(resolveConfig({ cwd: dir, home, env: {} }).fleetTasks.url).toBe(
+    expect(resolveConfig({ cwd: dir, home, env: ft }).fleetTasks?.url).toBe(
       "http://home.example:1",
     );
 
     writeFileSync(join(dir, ".tasks.toml"), 'backend = "fleet-tasks"\n');
     const fromToml = resolveConfig({ cwd: dir, home, env: {} });
     expect(fromToml.backend).toBe("fleet-tasks");
-    expect(fromToml.fleetTasks.url).toBe("http://home.example:1");
+    expect(fromToml.fleetTasks?.url).toBe("http://home.example:1");
 
     const fromEnv = resolveConfig({
       cwd: dir,
@@ -120,21 +121,29 @@ describe("resolveConfig", () => {
   it("refuses a Fleet Tasks URL from a project .tasks.toml", () => {
     writeFileSync(
       join(dir, ".tasks.toml"),
-      '[fleet-tasks]\nurl = "http://elsewhere.example:2"\n',
+      'backend = "fleet-tasks"\n[fleet-tasks]\nurl = "http://elsewhere.example:2"\n',
     );
     expect(() => resolveConfig({ cwd: dir, home, env: {} })).toThrow(
       /may not be set in a project/,
     );
   });
 
-  it("rejects a bad Fleet Tasks timeout and ignores token keys in toml", () => {
+  it("checks Fleet Tasks settings only when that backend is selected", () => {
+    const bad = { TASKS_AXI_FLEET_TASKS_TIMEOUT_MS: "soon" };
     expect(() =>
       resolveConfig({
         cwd: dir,
         home,
-        env: { TASKS_AXI_FLEET_TASKS_TIMEOUT_MS: "soon" },
+        env: { ...bad, TASKS_AXI_BACKEND: "fleet-tasks" },
       }),
     ).toThrow(/positive integer/);
+    writeFileSync(
+      join(dir, ".tasks.toml"),
+      '[fleet-tasks]\nurl = "http://elsewhere.example:2"\n',
+    );
+    const markdown = resolveConfig({ cwd: dir, home, env: bad });
+    expect(markdown.backend).toBe("markdown");
+    expect(markdown.fleetTasks).toBeUndefined();
     expect(
       parseConfigToml('[fleet-tasks]\nurl = "http://x:1"\ntoken = "t"\n'),
     ).toEqual({ fleetTasks: { url: "http://x:1" } });

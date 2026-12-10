@@ -11,7 +11,13 @@ import {
   takeBoolFlag,
   takeFlag,
 } from "../args.js";
-import { renderMutation, stateLabel, taskToJson } from "../confirm.js";
+import {
+  claimNote,
+  listAfterWrite,
+  renderMutation,
+  stateLabel,
+  taskToJson,
+} from "../confirm.js";
 import { requireCtx, type TasksContext } from "../context.js";
 import {
   blockedIds,
@@ -128,12 +134,12 @@ export async function startCommand(
 
   const already = current.state === "in_flight";
   const task = already ? current : await store.transition(id, "in_flight");
-  const all = (await store.list({})).items;
+  const all = await listAfterWrite(store, task);
   return renderMutation({
     json,
     confirm: already
       ? `start ${id} already in flight`
-      : `start ${id} -> ${stateLabel(task.state)}`,
+      : `start ${id} -> ${stateLabel(task.state)}${claimNote(task)}`,
     already,
     jsonPayload: {
       ok: true,

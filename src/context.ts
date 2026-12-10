@@ -39,7 +39,7 @@ function createStore(config: ResolvedConfig, env: NodeJS.ProcessEnv): Store {
       ...(config.archivePath ? { archivePath: config.archivePath } : {}),
     });
   }
-  if (config.backend === FLEET_TASKS_BACKEND) {
+  if (config.backend === FLEET_TASKS_BACKEND && config.fleetTasks) {
     // Credentials and the claim generation come from the environment only,
     // never from a project .tasks.toml a cloned repository could carry.
     return new FleetTasksStore({

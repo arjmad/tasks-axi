@@ -4,6 +4,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import {
   DEFAULT_FLEET_TASKS_TIMEOUT_MS,
   DEFAULT_FLEET_TASKS_URL,
+  FLEET_TASKS_BACKEND,
 } from "./backends/fleet-tasks.js";
 import { readFileSafe } from "./backends/lock.js";
 import { AxiError } from "./errors.js";
@@ -29,8 +30,8 @@ export interface ResolvedConfig {
   /** Optional archive path for pruned tasks (resolved to an absolute path). */
   archivePath?: string;
   doneKeep: number;
-  /** Fleet Tasks connection settings (used by the fleet-tasks backend). */
-  fleetTasks: { url: string; timeoutMs: number };
+  /** Fleet Tasks connection settings; resolved only for the fleet-tasks backend. */
+  fleetTasks?: { url: string; timeoutMs: number };
 }
 
 export interface ConfigOverrides {
@@ -232,6 +233,29 @@ function validateUrlValue(
   return value.trim();
 }
 
+function resolveFleetTasks(
+  env: NodeJS.ProcessEnv,
+  projectToml: TomlConfig,
+  homeToml: TomlConfig,
+): { url: string; timeoutMs: number } {
+  // The URL decides where the bearer token goes, so a project .tasks.toml (which
+  // any cloned repository can carry) may not choose it.
+  if (projectToml.fleetTasks?.url !== undefined) {
+    throw new AxiError(
+      "fleet-tasks.url may not be set in a project .tasks.toml",
+      "VALIDATION_ERROR",
+      [
+        "Set it in ~/.tasks-axi/config.toml or TASKS_AXI_FLEET_TASKS_URL instead",
+      ],
+    );
+  }
+  const url =
+    validateUrlValue(env.TASKS_AXI_FLEET_TASKS_URL, "TASKS_AXI_FLEET_TASKS_URL") ??
+    validateUrlValue(homeToml.fleetTasks?.url, "fleet-tasks.url") ??
+    DEFAULT_FLEET_TASKS_URL;
+  return { url, timeoutMs: resolveTimeout(env.TASKS_AXI_FLEET_TASKS_TIMEOUT_MS) };
+}
+
 function resolveTimeout(raw: string | undefined): number {
   if (raw === undefined || raw.trim() === "") return DEFAULT_FLEET_TASKS_TIMEOUT_MS;
   const value = Number(raw);
@@ -284,29 +308,10 @@ export function resolveConfig(overrides: ConfigOverrides = {}): ResolvedConfig {
       DEFAULT_KEEP,
   );
 
-  // The URL decides where the bearer token goes, so a project .tasks.toml (which
-  // any cloned repository can carry) may not choose it.
-  if (projectToml.fleetTasks?.url !== undefined) {
-    throw new AxiError(
-      "fleet-tasks.url may not be set in a project .tasks.toml",
-      "VALIDATION_ERROR",
-      [
-        "Set it in ~/.tasks-axi/config.toml or TASKS_AXI_FLEET_TASKS_URL instead",
-      ],
-    );
+  const config: ResolvedConfig = { backend, path, doneKeep };
+  if (backend === FLEET_TASKS_BACKEND) {
+    config.fleetTasks = resolveFleetTasks(env, projectToml, homeToml);
   }
-  const fleetTasksUrl =
-    validateUrlValue(env.TASKS_AXI_FLEET_TASKS_URL, "TASKS_AXI_FLEET_TASKS_URL") ??
-    validateUrlValue(homeToml.fleetTasks?.url, "fleet-tasks.url") ??
-    DEFAULT_FLEET_TASKS_URL;
-  const timeoutMs = resolveTimeout(env.TASKS_AXI_FLEET_TASKS_TIMEOUT_MS);
-
-  const config: ResolvedConfig = {
-    backend,
-    path,
-    doneKeep,
-    fleetTasks: { url: fleetTasksUrl, timeoutMs },
-  };
   if (archive) {
     config.archivePath = isAbsolute(archive) ? archive : resolve(cwd, archive);
   }

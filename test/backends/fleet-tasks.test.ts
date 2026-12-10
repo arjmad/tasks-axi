@@ -12,10 +12,12 @@ import {
   taskInputToRow,
 } from "../../src/backends/fleet-tasks.js";
 import {
+  addCommand,
   listCommand,
   rmCommand,
   showCommand,
 } from "../../src/commands/crud.js";
+import { publicFollowupCommand } from "../../src/commands/public-followup.js";
 import {
   doneCommand,
   holdCommand,
@@ -70,6 +72,14 @@ class StubFleetTasks {
   claims = new Map<string, StubClaim>();
   deps: { task_id: string; depends_on_id: string; rel_type: string }[] = [];
   requests: Recorded[] = [];
+  /** Fail every GET with a 500 while set (a server that answered a claim, then fell over). */
+  failGets = false;
+  /** Set failGets as soon as a claim succeeds. */
+  failGetsAfterClaim = false;
+  /** Set failGets as soon as a create succeeds. */
+  failGetsAfterCreate = false;
+  /** Fail every POST /deps with a 500 while set. */
+  failDeps = false;
   private server!: Server;
   private seq = 0;
   url = "";
@@ -145,6 +155,7 @@ class StubFleetTasks {
     const fail = (status: number, error: string, message: string) =>
       send(status, { error, message });
 
+    if (this.failGets && req.method === "GET") return fail(500, "boom", "down");
     const url = new URL(req.url ?? "/", "http://stub");
     const parts = url.pathname
       .split("/")
@@ -197,6 +208,7 @@ class StubFleetTasks {
           String(req.headers["x-fleet-actor"] ?? "operator"),
         );
       }
+      if (this.failGetsAfterCreate) this.failGets = true;
       return send(201, { task: row, claim, deduped: false });
     }
 
@@ -217,6 +229,11 @@ class StubFleetTasks {
     const action = parts[3];
     const input = body ?? {};
     if (action === "claim") {
+      const held = this.claims.get(row.id);
+      if (held && Date.parse(held.lease_expires_at) <= NOW) {
+        this.claims.delete(row.id);
+        if (row.lane === "active") row.lane = "ready";
+      }
       if (row.lane !== "ready") {
         return fail(
           409,
@@ -229,6 +246,7 @@ class StubFleetTasks {
         row.id,
         String(req.headers["x-fleet-actor"] ?? "operator"),
       );
+      if (this.failGetsAfterClaim) this.failGets = true;
       return send(200, { task: row, claim, idempotent: false });
     }
     if (action === "done") {
@@ -268,6 +286,7 @@ class StubFleetTasks {
       return send(200, { task: row });
     }
     if (action === "deps") {
+      if (this.failDeps) return fail(500, "boom", "deps down");
       const dependsOn = String(input.depends_on_id);
       if (!this.rows.has(dependsOn)) {
         return fail(
@@ -313,6 +332,8 @@ class StubFleetTasks {
 }
 
 let stub: StubFleetTasks;
+/** Pinned clock: stub leases expire at 13:00Z, so they are live at noon. */
+const NOW = Date.parse("2026-12-10T12:00:00.000Z");
 
 function ctxFor(
   options: { claim?: string; token?: string } = {},
@@ -323,6 +344,7 @@ function ctxFor(
     ...(options.token ? { token: options.token } : {}),
     ...(options.claim ? { claim: options.claim } : {}),
     today: () => "2026-12-10",
+    now: () => NOW,
   });
   return {
     store,
@@ -441,6 +463,7 @@ describe("fleet-tasks read mapping", () => {
         ],
       },
       "2026-12-10",
+      NOW,
     );
     expect(task).toMatchObject({
       id: "ship-1",
@@ -658,6 +681,49 @@ describe("fleet-tasks writes", () => {
     ).toBeUndefined();
   });
 
+  it("keeps the generation when the server fails right after the claim", async () => {
+    stub.row({ id: "work-1", lane: "ready" });
+    stub.failGetsAfterClaim = true;
+    const out = await startCommand(["work-1"], ctxFor());
+    expect(stub.failGets).toBe(true);
+    expect(out).toContain("ok: start work-1 -> In flight (claim gen-1)");
+
+    stub.failGets = false;
+    stub.failGetsAfterClaim = false;
+    stub.row({ id: "blocker-1", lane: "ready" });
+    stub.failGetsAfterCreate = true;
+    const added = JSON.parse(
+      await addCommand(
+        ["new-1", "New", "--start", "--blocked-by", "blocker-1", "--json"],
+        ctxFor(),
+      ),
+    );
+    expect(stub.failGets).toBe(true);
+    expect(added.task.meta.claim.generation).toMatch(/^gen-/);
+  });
+
+  it("treats an expired lease as queued, ready and reclaimable", async () => {
+    stub.row({ id: "stale-1", lane: "active" });
+    stub.claims.set("stale-1", {
+      task_id: "stale-1",
+      claimed_by: "gone",
+      generation: "gen-old",
+      lease_expires_at: "2026-12-10T11:00:00.000Z",
+    });
+    const ctx = ctxFor();
+    expect((await ctx.store.get("stale-1"))?.state).toBe("queued");
+    expect(await readyCommand([], ctx)).toContain("stale-1");
+    const started = JSON.parse(await startCommand(["stale-1", "--json"], ctx));
+    expect(started.already).toBeUndefined();
+    expect(started.task.meta.claim).toMatchObject({
+      claimed_by: "tester",
+      generation: "gen-1",
+    });
+    expect(stub.writes().map((w) => w.url)).toEqual([
+      "/api/tasks/stale-1/claim",
+    ]);
+  });
+
   it("refuses to start a row the server will not claim", async () => {
     stub.row({ id: "triage-1", lane: "inbox" });
     await expect(startCommand(["triage-1"], ctxFor())).rejects.toMatchObject({
@@ -668,7 +734,10 @@ describe("fleet-tasks writes", () => {
 
   it("closes a claimed row with its generation and proof", async () => {
     stub.row({ id: "work-1", lane: "ready", kind: "ship" });
-    await startCommand(["work-1"], ctxFor());
+    const started = JSON.parse(
+      await startCommand(["work-1", "--json"], ctxFor()),
+    );
+    const generation = started.task.meta.claim.generation as string;
     await expect(
       doneCommand(
         ["work-1", "--pr", "https://github.com/o/r/pull/9"],
@@ -676,10 +745,14 @@ describe("fleet-tasks writes", () => {
       ),
     ).rejects.toMatchObject({ code: "CONFLICT" });
 
-    const out = await doneCommand(
-      ["work-1", "--pr", "https://github.com/o/r/pull/9", "--note", "landed"],
-      ctxFor({ claim: "gen-1" }),
-    );
+    const args = [
+      "work-1",
+      "--pr",
+      "https://github.com/o/r/pull/9",
+      "--note",
+      "landed",
+    ];
+    const out = await doneCommand(args, ctxFor({ claim: generation }));
     expect(out).toContain("ok: done work-1 -> Done");
     const done = stub.writes().at(-1)!;
     expect(done.url).toBe("/api/tasks/work-1/done");
@@ -687,18 +760,71 @@ describe("fleet-tasks writes", () => {
       expected_lane: "active",
       proof: { pr_url: "https://github.com/o/r/pull/9" },
       reason: "landed",
-      generation: "gen-1",
+      generation,
     });
     expect((await ctxFor().store.get("work-1"))?.links).toContainEqual({
       kind: "pr",
       url: "https://github.com/o/r/pull/9",
     });
+
+    // A retry with the same proof is idempotent; a new proof is refused.
+    const writes = stub.writes().length;
+    expect(await doneCommand(args, ctxFor())).toContain("already");
+    await expect(
+      doneCommand(
+        ["work-1", "--pr", "https://github.com/o/r/pull/10"],
+        ctxFor(),
+      ),
+    ).rejects.toMatchObject({ code: "UNSUPPORTED" });
+    expect(stub.writes().length).toBe(writes);
+  });
+
+  it("matches a retried close against the stored proof, not the prose", async () => {
+    stub.row({
+      id: "closed-1",
+      lane: "done",
+      title: "Ship it https://github.com/o/r/pull/3",
+      body: "landed",
+      proof_json: { pr_url: "https://github.com/o/r/pull/4", reason: "merged" },
+    });
+    for (const args of [
+      ["closed-1", "--pr", "https://github.com/o/r/pull/3"],
+      ["closed-1", "--note", "landed"],
+    ]) {
+      await expect(doneCommand(args, ctxFor())).rejects.toMatchObject({
+        code: "UNSUPPORTED",
+      });
+    }
+    expect(
+      await doneCommand(
+        [
+          "closed-1",
+          "--pr",
+          "https://github.com/o/r/pull/4",
+          "--note",
+          "merged",
+        ],
+        ctxFor(),
+      ),
+    ).toContain("already");
+    expect(stub.writes()).toEqual([]);
+  });
+
+  it("refuses a malformed --pr before the permanent close", async () => {
+    stub.row({ id: "ship-1", lane: "ready", kind: "ship" });
+    await expect(
+      doneCommand(["ship-1", "--pr", "123"], ctxFor()),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    expect(stub.writes()).toEqual([]);
   });
 
   it("releases a claim on reopen and refuses to reopen a closed row", async () => {
     stub.row({ id: "work-1", lane: "ready" });
-    await startCommand(["work-1"], ctxFor());
-    const out = await reopenCommand(["work-1"], ctxFor({ claim: "gen-1" }));
+    const line = await startCommand(["work-1"], ctxFor());
+    expect(line).toContain("ok: start work-1 -> In flight (claim gen-1)");
+    const generation = /\(claim ([^)]+)\)/.exec(line)?.[1];
+    expect(generation).toBeDefined();
+    const out = await reopenCommand(["work-1"], ctxFor({ claim: generation }));
     expect(out).toContain("ok: reopen work-1 -> Queued");
     expect(stub.rows.get("work-1")?.lane).toBe("ready");
 
@@ -708,6 +834,38 @@ describe("fleet-tasks writes", () => {
       code: "UNSUPPORTED",
     });
     expect(stub.writes().length).toBe(before);
+  });
+
+  it("names the created row and its missing edges when linking fails", async () => {
+    stub.row({ id: "blocker-1" });
+    stub.failDeps = true;
+    await expect(
+      ctxFor().store.create({
+        id: "new-1",
+        title: "New",
+        deps: [{ type: "blocked-by", id: "blocker-1" }],
+      }),
+    ).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: expect.stringContaining(
+        'Created "new-1" but could not link blocker-1',
+      ),
+      suggestions: [
+        "Run `tasks-axi block new-1 --by blocker-1 --backend fleet-tasks`",
+      ],
+    });
+    expect(stub.rows.has("new-1")).toBe(true);
+
+    // A same-id retry does not confirm a row that still lacks the edge.
+    stub.failDeps = false;
+    await expect(
+      addCommand(["new-1", "New", "--blocked-by", "blocker-1"], ctxFor()),
+    ).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: expect.stringContaining(
+        "already exists without blocked-by: blocker-1",
+      ),
+    });
   });
 
   it("adds a dependency once", async () => {
@@ -740,7 +898,11 @@ describe("fleet-tasks writes", () => {
       () => rmCommand(["a-1"], ctx),
       () => mvCommand(["a-1", "--to", "/nonexistent/other.md"], ctx),
       () => ctx.store.update("a-1", { title: "new" }),
+      () => publicFollowupCommand(["list"], ctx),
     ];
+    await expect(
+      ctx.store.create({ id: "ready", title: "shadowed" }),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
     for (const run of refusals) {
       await expect(run()).rejects.toMatchObject({ code: "UNSUPPORTED" });
     }

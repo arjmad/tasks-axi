@@ -11,7 +11,13 @@ import {
 import { takeBody } from "../body.js";
 import { deriveLinks, extractTags } from "../backends/markdown-grammar.js";
 import { PR_URL_EXPECTED } from "../pr-url.js";
-import { renderMutation, stateLabel, taskToJson } from "../confirm.js";
+import {
+  claimNote,
+  listAfterWrite,
+  renderMutation,
+  stateLabel,
+  taskToJson,
+} from "../confirm.js";
 import { requireCtx, type TasksContext } from "../context.js";
 import { blockedIds, heldTasks } from "../derive.js";
 import { AxiError, notFound, unsupported } from "../errors.js";
@@ -34,7 +40,7 @@ import {
   type TaskUpdateChange,
 } from "../model.js";
 import type { Store } from "../store.js";
-import { getSuggestions } from "../suggestions.js";
+import { getSuggestions, withSuggestionGlobals } from "../suggestions.js";
 import { renderHelp, renderOutput, renderScalar } from "../toon.js";
 import {
   LIST_EXTRA_FIELDS,
@@ -293,6 +299,21 @@ export async function addCommand(
   if (!mint) {
     const existing = await store.get(id);
     if (existing) {
+      // A retry only confirms a row that already has every requested edge.
+      const unlinked = deps.filter(
+        (dep) =>
+          !existing.deps.some((d) => d.id === dep.id && d.type === dep.type),
+      );
+      if (unlinked.length > 0) {
+        throw new AxiError(
+          `Task "${id}" already exists without ${unlinked.map((d) => `${d.type}: ${d.id}`).join(", ")}`,
+          "CONFLICT",
+          withSuggestionGlobals(
+            unlinked.map((d) => `Run \`tasks-axi block ${id} --by ${d.id}\``),
+            context?.suggestionGlobals,
+          ),
+        );
+      }
       const all = (await store.list({})).items;
       return renderMutation({
         json,
@@ -337,10 +358,10 @@ export async function addCommand(
   if (priority !== undefined) input.priority = priority;
 
   const task = await store.create(input);
-  const all = (await store.list({})).items;
+  const all = await listAfterWrite(store, task);
   return renderMutation({
     json,
-    confirm: `added ${id}${addAttrs(task)} -> ${stateLabel(task.state)}`,
+    confirm: `added ${id}${addAttrs(task)} -> ${stateLabel(task.state)}${claimNote(task)}`,
     jsonPayload: { ok: true, action: "add", task: taskToJson(task, all) },
     detail: renderTaskDetail(task, all, false, showFullTextHint(task)),
     suggestions: getSuggestions({
