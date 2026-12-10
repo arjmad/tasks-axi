@@ -12,6 +12,7 @@ import {
   takeFlag,
 } from "../args.js";
 import {
+  claimGeneration,
   claimNote,
   listAfterWrite,
   renderMutation,
@@ -151,6 +152,7 @@ export async function startCommand(
       action: "start",
       id,
       state: task.state,
+      claim: claimGeneration(task),
       globals: context?.suggestionGlobals,
     }),
   });

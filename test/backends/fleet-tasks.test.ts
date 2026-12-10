@@ -78,6 +78,8 @@ class StubFleetTasks {
   failGetsAfterClaim = false;
   /** Set failGets as soon as a create succeeds. */
   failGetsAfterCreate = false;
+  /** Send headers and part of the body, then stall. */
+  stallBody = false;
   /** Fail every POST /deps with a 500 while set. */
   failDeps = false;
   private server!: Server;
@@ -148,6 +150,12 @@ class StubFleetTasks {
       headers: req.headers,
       body,
     });
+    if (this.stallBody) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.write("{");
+      setTimeout(() => res.destroy(), 1000);
+      return;
+    }
     const send = (status: number, payload: unknown) => {
       res.writeHead(status, { "Content-Type": "application/json" });
       res.end(JSON.stringify(payload));
@@ -651,15 +659,28 @@ describe("fleet-tasks writes", () => {
       lane: "parked",
       options_json: { note: "vendor", hold_kind: "external" },
     });
-    expect(taskInputToRow({ ...base, priority: 4 })).toMatchObject({
+    expect(taskInputToRow({ ...base, priority: 3 })).toMatchObject({
       priority: "p3",
     });
+    expect(() => taskInputToRow({ ...base, priority: 4 })).toThrow(/p0-p3/);
     expect(
       taskInputToRow({
         ...base,
         links: [{ kind: "pr", url: "https://github.com/o/r/pull/1" }],
       }),
     ).toMatchObject({ title: "t https://github.com/o/r/pull/1" });
+  });
+
+  it("hints at the hold after add and at the claim after start", async () => {
+    const added = await addCommand(["triage-9", "Look at this"], ctxFor());
+    expect(added).toContain("tasks-axi show triage-9");
+    expect(added).not.toContain("tasks-axi start triage-9");
+
+    stub.row({ id: "work-9", lane: "ready" });
+    const started = await startCommand(["work-9"], ctxFor());
+    expect(started).toContain(
+      "Run `tasks-axi done work-9 --pr <url>` with TASKS_AXI_FLEET_TASKS_CLAIM=gen-1 set when it ships",
+    );
   });
 
   it("claims on start and hands the generation back once", async () => {
@@ -933,6 +954,14 @@ describe("fleet-tasks errors and wiring", () => {
     // Restart so afterEach can stop it again.
     stub = new StubFleetTasks();
     await stub.start();
+  });
+
+  it("reports a body that stalls past the timeout as UNAVAILABLE", async () => {
+    stub.stallBody = true;
+    const store = new FleetTasksStore({ url: stub.url, timeoutMs: 200 });
+    await expect(store.list({})).rejects.toMatchObject({
+      code: "UNAVAILABLE",
+    });
   });
 
   it("rejects a non-http URL", () => {

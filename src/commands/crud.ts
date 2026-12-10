@@ -12,6 +12,7 @@ import { takeBody } from "../body.js";
 import { deriveLinks, extractTags } from "../backends/markdown-grammar.js";
 import { PR_URL_EXPECTED } from "../pr-url.js";
 import {
+  claimGeneration,
   claimNote,
   listAfterWrite,
   renderMutation,
@@ -19,7 +20,7 @@ import {
   taskToJson,
 } from "../confirm.js";
 import { requireCtx, type TasksContext } from "../context.js";
-import { blockedIds, heldTasks } from "../derive.js";
+import { blockedIds, heldTasks, isHoldActive } from "../derive.js";
 import { AxiError, notFound, unsupported } from "../errors.js";
 import { parseFields } from "../fields.js";
 import { formatCountLine } from "../format.js";
@@ -353,6 +354,8 @@ export async function addCommand(
       action: "add",
       id,
       state: task.state,
+      held: isHoldActive(task),
+      claim: claimGeneration(task),
       globals: context?.suggestionGlobals,
     }),
   });

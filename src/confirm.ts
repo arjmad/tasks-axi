@@ -38,13 +38,19 @@ export function stateLabel(state: State): string {
  * backend returns the generation only once, in the claim's own response, so the
  * confirmation line carries it. Only a bounded token shape is printed.
  */
-export function claimNote(task: Task): string {
+/** A fresh claim's one-time generation, when the write handed one back. */
+export function claimGeneration(task: Task): string | undefined {
   const claim = task.meta?.claim as { generation?: unknown } | undefined;
   const generation = claim?.generation;
   return typeof generation === "string" &&
     /^[A-Za-z0-9._-]{1,200}$/.test(generation)
-    ? ` (claim ${generation})`
-    : "";
+    ? generation
+    : undefined;
+}
+
+export function claimNote(task: Task): string {
+  const generation = claimGeneration(task);
+  return generation ? ` (claim ${generation})` : "";
 }
 
 /**

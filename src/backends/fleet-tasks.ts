@@ -34,7 +34,8 @@ import { deriveLinks } from "./markdown-grammar.js";
  *   captain            -> queued, held (captain)
  *   scheduled          -> queued, held until wake_at (captain when owned by
  *                         the captain, else options_json.hold_kind or future)
- *   parked             -> queued, held (options_json.hold_kind, else parked)
+ *   parked             -> queued, held (captain when owned by the captain,
+ *                         else options_json.hold_kind or parked)
  *   active             -> in_flight (the lease rides in meta.claim); a lease
  *                         already expired reads as queued, since the server
  *                         lets anyone reclaim it and lists it as ready
@@ -315,7 +316,14 @@ export function taskInputToRow(input: TaskInput): Record<string, unknown> {
   if (input.kind !== undefined) body.kind = input.kind;
   if (input.repo !== undefined) body.repo = input.repo;
   if (input.priority !== undefined) {
-    body.priority = `p${Math.min(Math.max(input.priority, 0), 3)}`;
+    if (input.priority > 3) {
+      throw new AxiError(
+        `Fleet Tasks priorities are p0-p3; ${input.priority} has no lane`,
+        "VALIDATION_ERROR",
+        ["Pass --priority 0, 1, 2 or 3"],
+      );
+    }
+    body.priority = `p${Math.max(input.priority, 0)}`;
   }
   if (input.created) body.created_at = `${input.created}T00:00:00Z`;
   for (const key of META_INPUTS) {
@@ -456,13 +464,16 @@ export class FleetTasksStore implements Store {
     if (payload !== undefined) headers["Content-Type"] = "application/json";
 
     let res: Response;
+    let text: string;
     try {
+      // The timeout covers the body too, so it is read inside the same guard.
       res = await fetch(`${this.base}${path}`, {
         method,
         headers,
         ...(payload !== undefined ? { body: JSON.stringify(payload) } : {}),
         signal: AbortSignal.timeout(this.timeoutMs),
       });
+      text = await res.text();
     } catch (err) {
       const cause = err instanceof Error ? err.message : String(err);
       throw new AxiError(
@@ -474,7 +485,6 @@ export class FleetTasksStore implements Store {
       );
     }
 
-    const text = await res.text();
     let body: unknown;
     try {
       body = text === "" ? {} : JSON.parse(text);

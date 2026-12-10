@@ -278,7 +278,7 @@ Each lane maps onto a state, and lanes that keep a row out of dispatch map onto 
 | `inbox`           | queued, held (`external`, awaiting triage)                                                                  |
 | `captain`         | queued, held (`captain`)                                                                                    |
 | `scheduled`       | queued, held until `wake_at` (`captain` for a captain-owned row, else `options_json.hold_kind` or `future`) |
-| `parked`          | queued, held (`options_json.hold_kind`, else `parked`)                                                      |
+| `parked`          | queued, held (`captain` for a captain-owned row, else `options_json.hold_kind` or `parked`)                 |
 | `active`          | in flight; the lease is in `meta.claim`                                                                     |
 | `done`, `dropped` | done; `meta.lane` says which                                                                                |
 
