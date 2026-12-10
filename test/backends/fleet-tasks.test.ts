@@ -99,8 +99,8 @@ class StubFleetTasks {
       wake_at: null,
       options_json: null,
       proof_json: null,
-      created_at: "2026-12-01T00:00:00.000Z",
-      updated_at: "2026-12-02T00:00:00.000Z",
+      created_at: localNoon("2026-12-01"),
+      updated_at: localNoon("2026-12-02"),
       closed_at: null,
       ...partial,
     };
@@ -183,6 +183,7 @@ class StubFleetTasks {
           lane ? t.lane === lane : !["done", "dropped"].includes(t.lane),
         )
         .filter((t) => !repo || t.repo === repo)
+        .slice(0, Number(url.searchParams.get("limit") ?? 2000))
         .map((t) => ({
           ...t,
           blocked_by: this.blockedBy(t.id),
@@ -280,7 +281,7 @@ class StubFleetTasks {
       }
       this.claims.delete(row.id);
       row.lane = "done";
-      row.closed_at = "2026-12-10T12:00:00.000Z";
+      row.closed_at = localNoon("2026-12-10");
       row.proof_json = {
         ...((input.proof as Record<string, unknown>) ?? {}),
         ...(input.reason ? { reason: input.reason } : {}),
@@ -352,6 +353,11 @@ let stub: StubFleetTasks;
 /** Pinned clock: stub leases expire at 13:00Z, so they are live at noon. */
 const NOW = Date.parse("2026-12-10T12:00:00.000Z");
 
+/** Noon local time on a date, so it reads back as that local date in any zone. */
+function localNoon(date: string): string {
+  return new Date(`${date}T12:00:00`).toISOString();
+}
+
 function ctxFor(
   options: { claim?: string; token?: string } = {},
 ): TasksContext {
@@ -390,7 +396,7 @@ describe("fleet-tasks read mapping", () => {
       title: "t",
       kind: "task",
       owner: "fleet",
-      created_at: "2026-12-01T00:00:00.000Z",
+      created_at: localNoon("2026-12-01"),
     };
     const map = (row: Record<string, unknown>) =>
       rowToTask(
@@ -418,7 +424,7 @@ describe("fleet-tasks read mapping", () => {
     expect(
       map({
         lane: "scheduled",
-        wake_at: "2027-01-15T09:00:00.000Z",
+        wake_at: localNoon("2027-01-15"),
         options_json: { note: "mid-January" },
       }).hold,
     ).toEqual({ reason: "mid-January", kind: "future", until: "2027-01-15" });
@@ -427,12 +433,12 @@ describe("fleet-tasks read mapping", () => {
       map({
         lane: "scheduled",
         owner: "arjun",
-        wake_at: "2027-01-15T09:00:00Z",
+        wake_at: localNoon("2027-01-15"),
       }).hold,
     ).toMatchObject({ kind: "captain", until: "2027-01-15" });
     // A wake date already reached keeps the hold (the lane still holds it).
     expect(
-      map({ lane: "scheduled", wake_at: "2026-12-10T09:00:00Z" }).hold,
+      map({ lane: "scheduled", wake_at: localNoon("2026-12-10") }).hold,
     ).toEqual({ reason: "scheduled", kind: "future" });
     expect(
       map({
@@ -461,8 +467,8 @@ describe("fleet-tasks read mapping", () => {
         due_at: "2026-12-31",
         options_json: null,
         proof_json: { report_path: "data/ship-1/report.md" },
-        created_at: "2026-12-01T05:00:00.000Z",
-        updated_at: "2026-12-03T05:00:00.000Z",
+        created_at: localNoon("2026-12-01"),
+        updated_at: localNoon("2026-12-03"),
         closed_at: null,
       },
       {
@@ -517,7 +523,7 @@ describe("fleet-tasks read mapping", () => {
     stub.row({
       id: "shipped-1",
       lane: "done",
-      closed_at: "2026-12-09T00:00:00Z",
+      closed_at: localNoon("2026-12-09"),
     });
     stub.deps.push({
       task_id: "work-1",
@@ -656,7 +662,7 @@ describe("fleet-tasks writes", () => {
         hold: { reason: "later", kind: "future", until: "2027-01-02" },
       }),
     ).toMatchObject({
-      wake_at: "2027-01-02T00:00:00Z",
+      wake_at: new Date("2027-01-02T00:00:00").toISOString(),
       options_json: { note: "later" },
     });
     expect(
@@ -992,6 +998,27 @@ describe("fleet-tasks errors and wiring", () => {
     await expect(store.list({})).rejects.toMatchObject({
       code: "UNAVAILABLE",
     });
+  });
+
+  it("splits a capped read of open work by lane, and refuses a capped lane", async () => {
+    stub.row({ id: "r-1", lane: "ready" });
+    stub.row({ id: "r-2", lane: "ready" });
+    stub.row({ id: "c-1", lane: "captain" });
+    const store = new FleetTasksStore({
+      url: stub.url,
+      listCap: 2,
+      today: () => "2026-12-10",
+      now: () => NOW,
+    });
+    const err = await store.list({ state: "queued" }).catch((e: unknown) => e);
+    expect(err).toMatchObject({
+      code: "UNSUPPORTED",
+      message: expect.stringContaining("cap for the ready lane"),
+    });
+    stub.rows.delete("r-2");
+    stub.row({ id: "s-1", lane: "scheduled" });
+    const ids = (await store.list({ state: "queued" })).items.map((t) => t.id);
+    expect(ids.sort()).toEqual(["c-1", "r-1", "s-1"]);
   });
 
   it("rejects a non-http URL", () => {

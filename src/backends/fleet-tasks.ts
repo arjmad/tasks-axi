@@ -73,6 +73,8 @@ export interface FleetTasksStoreOptions {
   today?: () => string;
   /** Current time in ms, for claim lease expiry (tests pin it). */
   now?: () => number;
+  /** Rows per list request; the server's maximum (tests lower it). */
+  listCap?: number;
 }
 
 /** A Fleet Tasks row as the API returns it (only the fields we read). */
@@ -116,6 +118,14 @@ interface FtShow {
 }
 
 const CLOSED_LANES = new Set(["done", "dropped"]);
+const OPEN_LANES = [
+  "inbox",
+  "ready",
+  "active",
+  "captain",
+  "scheduled",
+  "parked",
+];
 
 /** Columns copied into `meta` when present (lane always is). */
 const META_COLUMNS = [
@@ -181,8 +191,15 @@ function isHoldKind(value: unknown): value is HoldKind {
   );
 }
 
+/** The local calendar date of a server timestamp, as markdown dates are. */
 function dateOf(value: string | null | undefined): string | undefined {
-  return value ? value.slice(0, 10) : undefined;
+  if (!value) return undefined;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return value.slice(0, 10);
+  const month = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${d.getFullYear()}-${month}-${day}`;
 }
 
 function priorityOf(value: string | null | undefined): number | undefined {
@@ -351,7 +368,10 @@ export function taskInputToRow(input: TaskInput): Record<string, unknown> {
       if (!hold.until) body.lane = "parked";
       if (!hold.until && hold.kind === "future") options.hold_kind = "future";
     }
-    if (hold.until) body.wake_at = `${hold.until}T00:00:00Z`;
+    // Local midnight, so the row wakes on the date the caller named.
+    if (hold.until) {
+      body.wake_at = new Date(`${hold.until}T00:00:00`).toISOString();
+    }
     body.options_json = options;
     delete body.start_active;
   }
@@ -404,6 +424,7 @@ export class FleetTasksStore implements Store {
   private readonly timeoutMs: number;
   private readonly today: () => string;
   private readonly now: () => number;
+  private readonly listCap: number;
 
   constructor(options: FleetTasksStoreOptions) {
     let parsed: URL;
@@ -429,6 +450,7 @@ export class FleetTasksStore implements Store {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_FLEET_TASKS_TIMEOUT_MS;
     this.today = options.today ?? currentLocalDate;
     this.now = options.now ?? Date.now;
+    this.listCap = options.listCap ?? LIST_CAP;
   }
 
   capabilities(): Capabilities {
@@ -560,7 +582,7 @@ export class FleetTasksStore implements Store {
     lane: string | undefined,
     query: TaskQuery,
   ): Promise<FtRow[]> {
-    const params = new URLSearchParams({ limit: String(LIST_CAP) });
+    const params = new URLSearchParams({ limit: String(this.listCap) });
     if (lane) params.set("lane", lane);
     if (query.repo) params.set("repo", query.repo);
     if (query.kind) params.set("kind", query.kind);
@@ -571,14 +593,23 @@ export class FleetTasksStore implements Store {
     const rows = body.tasks ?? [];
     // Closed lanes come newest first, so a capped read only drops the oldest
     // closed rows; a capped read of open work would silently lose live rows.
-    if (rows.length >= LIST_CAP && (!lane || !CLOSED_LANES.has(lane))) {
-      throw new AxiError(
-        `Fleet Tasks returned its ${LIST_CAP}-row cap for open tasks; the list would be incomplete`,
-        "UNSUPPORTED",
-        ["Narrow the list with --repo or --kind"],
-      );
+    if (rows.length < this.listCap || (lane && CLOSED_LANES.has(lane))) {
+      return rows;
     }
-    return rows;
+    // The API has no paging, so a capped read of all open work is split by
+    // lane, which lifts the cap to one per lane.
+    if (!lane) {
+      const perLane: FtRow[] = [];
+      for (const open of OPEN_LANES) {
+        perLane.push(...(await this.listRows(open, query)));
+      }
+      return perLane;
+    }
+    throw new AxiError(
+      `Fleet Tasks returned its ${this.listCap}-row cap for the ${lane} lane, so the list would be incomplete`,
+      "UNSUPPORTED",
+      [`Close or drop rows in the ${lane} lane, then retry`],
+    );
   }
 
   // -------------------------------------------------------------------------

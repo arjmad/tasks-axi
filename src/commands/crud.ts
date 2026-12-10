@@ -324,6 +324,7 @@ export async function addCommand(
                 action: "add",
                 id,
                 state: existing.state,
+                held: isHoldActive(existing),
                 globals: context?.suggestionGlobals,
               }),
       });
