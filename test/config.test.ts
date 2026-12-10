@@ -141,9 +141,18 @@ describe("resolveConfig", () => {
       join(dir, ".tasks.toml"),
       '[fleet-tasks]\nurl = "http://elsewhere.example:2"\n',
     );
+    mkdirSync(join(home, ".tasks-axi"), { recursive: true });
+    writeFileSync(
+      join(home, ".tasks-axi", "config.toml"),
+      "[fleet-tasks]\nurl = 123\n",
+    );
     const markdown = resolveConfig({ cwd: dir, home, env: bad });
     expect(markdown.backend).toBe("markdown");
     expect(markdown.fleetTasks).toBeUndefined();
+    rmSync(join(dir, ".tasks.toml"));
+    expect(() =>
+      resolveConfig({ cwd: dir, home, env: { TASKS_AXI_BACKEND: "fleet-tasks" } }),
+    ).toThrow(/fleet-tasks.url must be a quoted string/);
     expect(
       parseConfigToml('[fleet-tasks]\nurl = "http://x:1"\ntoken = "t"\n'),
     ).toEqual({ fleetTasks: { url: "http://x:1" } });

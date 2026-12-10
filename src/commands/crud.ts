@@ -40,7 +40,7 @@ import {
   type TaskUpdateChange,
 } from "../model.js";
 import type { Store } from "../store.js";
-import { getSuggestions, withSuggestionGlobals } from "../suggestions.js";
+import { getSuggestions } from "../suggestions.js";
 import { renderHelp, renderOutput, renderScalar } from "../toon.js";
 import {
   LIST_EXTRA_FIELDS,
@@ -299,21 +299,6 @@ export async function addCommand(
   if (!mint) {
     const existing = await store.get(id);
     if (existing) {
-      // A retry only confirms a row that already has every requested edge.
-      const unlinked = deps.filter(
-        (dep) =>
-          !existing.deps.some((d) => d.id === dep.id && d.type === dep.type),
-      );
-      if (unlinked.length > 0) {
-        throw new AxiError(
-          `Task "${id}" already exists without ${unlinked.map((d) => `${d.type}: ${d.id}`).join(", ")}`,
-          "CONFLICT",
-          withSuggestionGlobals(
-            unlinked.map((d) => `Run \`tasks-axi block ${id} --by ${d.id}\``),
-            context?.suggestionGlobals,
-          ),
-        );
-      }
       const all = (await store.list({})).items;
       return renderMutation({
         json,

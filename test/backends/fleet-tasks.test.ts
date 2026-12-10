@@ -163,6 +163,9 @@ class StubFleetTasks {
       .map(decodeURIComponent);
     if (parts[0] !== "api" || parts[1] !== "tasks")
       return fail(404, "nope", "no route");
+    // Like Express, the static ready-list route matches the raw path only.
+    if (req.method === "GET" && url.pathname === "/api/tasks/ready")
+      return send(200, { tasks: [] });
 
     if (req.method === "GET" && parts.length === 2) {
       const lane = url.searchParams.get("lane");
@@ -700,6 +703,7 @@ describe("fleet-tasks writes", () => {
     );
     expect(stub.failGets).toBe(true);
     expect(added.task.meta.claim.generation).toMatch(/^gen-/);
+    expect(added.task.deps).toEqual([{ type: "blocked-by", id: "blocker-1" }]);
   });
 
   it("treats an expired lease as queued, ready and reclaimable", async () => {
@@ -856,16 +860,26 @@ describe("fleet-tasks writes", () => {
     });
     expect(stub.rows.has("new-1")).toBe(true);
 
-    // A same-id retry does not confirm a row that still lacks the edge.
-    stub.failDeps = false;
+    // A started row's one-time generation survives the partial failure.
     await expect(
-      addCommand(["new-1", "New", "--blocked-by", "blocker-1"], ctxFor()),
+      addCommand(
+        ["new-2", "New", "--start", "--blocked-by", "blocker-1"],
+        ctxFor(),
+      ),
     ).rejects.toMatchObject({
       code: "CONFLICT",
-      message: expect.stringContaining(
-        "already exists without blocked-by: blocker-1",
+      message: expect.stringMatching(
+        /^Created "new-2" \(claim gen-\d+\) but could not link blocker-1/,
       ),
     });
+  });
+
+  it("reads and claims a row whose id is the ready route's name", async () => {
+    stub.row({ id: "ready", lane: "ready", title: "Named ready" });
+    const ctx = ctxFor();
+    expect((await ctx.store.get("ready"))?.title).toBe("Named ready");
+    const started = JSON.parse(await startCommand(["ready", "--json"], ctx));
+    expect(started.task.meta.claim.generation).toMatch(/^gen-/);
   });
 
   it("adds a dependency once", async () => {
@@ -900,9 +914,6 @@ describe("fleet-tasks writes", () => {
       () => ctx.store.update("a-1", { title: "new" }),
       () => publicFollowupCommand(["list"], ctx),
     ];
-    await expect(
-      ctx.store.create({ id: "ready", title: "shadowed" }),
-    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
     for (const run of refusals) {
       await expect(run()).rejects.toMatchObject({ code: "UNSUPPORTED" });
     }

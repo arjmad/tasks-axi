@@ -50,7 +50,8 @@ interface TomlConfig {
     done_keep?: number;
   };
   fleetTasks?: {
-    url?: string;
+    /** Kept raw; validated only when the fleet-tasks backend is selected. */
+    url?: string | number;
   };
 }
 
@@ -101,7 +102,7 @@ export function parseConfigToml(src: string): TomlConfig {
       continue;
     }
     if (table === "fleet-tasks") {
-      config.fleetTasks = { url: requireTomlString(value, source) };
+      config.fleetTasks = { url: value };
       continue;
     }
     config.markdown ??= {};
@@ -251,7 +252,12 @@ function resolveFleetTasks(
   }
   const url =
     validateUrlValue(env.TASKS_AXI_FLEET_TASKS_URL, "TASKS_AXI_FLEET_TASKS_URL") ??
-    validateUrlValue(homeToml.fleetTasks?.url, "fleet-tasks.url") ??
+    validateUrlValue(
+      homeToml.fleetTasks?.url === undefined
+        ? undefined
+        : requireTomlString(homeToml.fleetTasks.url, "fleet-tasks.url"),
+      "fleet-tasks.url",
+    ) ??
     DEFAULT_FLEET_TASKS_URL;
   return { url, timeoutMs: resolveTimeout(env.TASKS_AXI_FLEET_TASKS_TIMEOUT_MS) };
 }

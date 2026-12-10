@@ -508,14 +508,16 @@ export class FleetTasksStore implements Store {
   }
 
   private taskPath(id: string, action?: string): string {
-    const base = `/api/tasks/${encodeURIComponent(id)}`;
+    // GET /api/tasks/ready is the ready list; percent-encoding one letter keeps
+    // a row named "ready" on the /:id routes (Express decodes the parameter).
+    const segment = id === "ready" ? "%72eady" : encodeURIComponent(id);
+    const base = `/api/tasks/${segment}`;
     return action ? `${base}/${action}` : base;
   }
 
   private async show(id: string): Promise<FtShow | null> {
     try {
       const shown = await this.request<FtShow>("GET", this.taskPath(id));
-      // GET /api/tasks/ready is the ready list, so an id of "ready" has no row.
       return shown.task ? shown : null;
     } catch (err) {
       if (err instanceof AxiError && err.code === "NOT_FOUND") return null;
@@ -603,14 +605,6 @@ export class FleetTasksStore implements Store {
     if (input.public_followup) {
       throw unsupported("public follow-ups", FLEET_TASKS_BACKEND);
     }
-    if (input.id === "ready") {
-      // GET /api/tasks/ready is the ready list, so such a row could never be read.
-      throw new AxiError(
-        'The Fleet Tasks API reserves the id "ready"',
-        "VALIDATION_ERROR",
-        ["Choose another id"],
-      );
-    }
     const body = await this.request<{
       task: FtRow;
       claim?: FtClaim | null;
@@ -630,8 +624,11 @@ export class FleetTasksStore implements Store {
       } catch (err) {
         const missing = deps.slice(index).map((d) => d.id);
         const cause = err instanceof Error ? err.message : String(err);
+        const claimed = body.claim?.generation
+          ? ` (claim ${body.claim.generation})`
+          : "";
         throw new AxiError(
-          `Created "${input.id}" but could not link ${missing.join(", ")}: ${cause}`,
+          `Created "${input.id}"${claimed} but could not link ${missing.join(", ")}: ${cause}`,
           "CONFLICT",
           missing.map(
             (m) =>
@@ -648,7 +645,14 @@ export class FleetTasksStore implements Store {
       shown = await this.requireShow(input.id);
     } catch (err) {
       if (!body.claim) throw err;
-      shown = { task: body.task, deps: [] };
+      shown = {
+        task: body.task,
+        deps: deps.map((dep) => ({
+          task_id: input.id,
+          depends_on_id: dep.id,
+          rel_type: DEP_TO_REL[dep.type],
+        })),
+      };
     }
     return this.toTask(shown, body.claim ?? shown.claim ?? null);
   }
