@@ -8,7 +8,7 @@ import {
   showCommand,
   updateCommand,
 } from "../../src/commands/crud.js";
-import { makeBacklog } from "../helpers.js";
+import { FIRSTMATE_FIXTURE, makeBacklog } from "../helpers.js";
 
 describe("crud commands", () => {
   describe("add", () => {
@@ -391,12 +391,54 @@ describe("crud commands", () => {
       }
     });
 
+    it("refuses --meta on a backend that stores no native fields", async () => {
+      const b = makeBacklog();
+      try {
+        const before = b.read();
+        await expect(
+          addCommand(["meta-q1", "t", "--meta", "domain=fleet"], b.ctx),
+        ).rejects.toMatchObject({ code: "UNSUPPORTED" });
+        expect(b.read()).toBe(before);
+      } finally {
+        b.cleanup();
+      }
+    });
+
     it("exposes usage help text", () => {
       expect(ADD_HELP).toContain("usage: tasks-axi add");
     });
   });
 
   describe("list", () => {
+    it("emits every matched task in full with --json", async () => {
+      const b = makeBacklog(FIRSTMATE_FIXTURE);
+      try {
+        const all = JSON.parse(await listCommand(["--json"], b.ctx)) as {
+          count: number;
+          total: number;
+          tasks: Record<string, unknown>[];
+        };
+        expect(all.count).toBe(all.tasks.length);
+        expect(all.total).toBe(all.count);
+        for (const task of all.tasks) {
+          expect(task).toHaveProperty("body");
+          expect(task).toHaveProperty("blocked");
+          expect(task).toHaveProperty("held");
+        }
+        const limited = JSON.parse(
+          await listCommand(
+            ["--state", "queued", "--limit", "1", "--json"],
+            b.ctx,
+          ),
+        ) as { count: number; total: number; tasks: { state: string }[] };
+        expect(limited.count).toBe(1);
+        expect(limited.tasks[0].state).toBe("queued");
+        expect(limited.total).toBeGreaterThanOrEqual(1);
+      } finally {
+        b.cleanup();
+      }
+    });
+
     it("emits a count line and the default compact schema", async () => {
       const b = makeBacklog();
       try {
@@ -590,6 +632,20 @@ describe("crud commands", () => {
         expect(out).toContain("use --full");
         const full = await showCommand(["owns-widget-h7", "--full"], b.ctx);
         expect(full).not.toContain("use --full");
+      } finally {
+        b.cleanup();
+      }
+    });
+
+    it("prints the whole task, body untruncated, with --json", async () => {
+      const b = makeBacklog();
+      try {
+        const out = JSON.parse(
+          await showCommand(["multi-line-w8", "--json"], b.ctx),
+        ) as { task: { id: string; body: string; blocked: boolean } };
+        expect(out.task.id).toBe("multi-line-w8");
+        expect(out.task.body).toContain("Follow-up note added later");
+        expect(typeof out.task.blocked).toBe("boolean");
       } finally {
         b.cleanup();
       }

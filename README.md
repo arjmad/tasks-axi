@@ -134,6 +134,7 @@ Use `ready --include-held` to show dispatchable ready work and a separate `held`
 Use `list --state held` or `list --fields held,hold_reason,hold_kind,hold_until` when you need to scan active hold state directly.
 Pass `--json` to any mutation for a machine-readable result object (`{ "ok": true, "action": …, "task": { … } }` or operation-specific result fields) instead of TOON, so an agent can confirm a write deterministically without a follow-up read.
 For `mv`, a single task returns `id`, while a multi-task move returns first-occurrence-ordered, deduplicated `ids`, plus `from` and `to`.
+`list --json` and `show <id> --json` are the machine-readable reads: `{ "count", "total", "tasks": [ … ] }` and `{ "task": { … } }`, each task in full (body, deps, hold, links, `meta`, and the derived `blocked`, `blocked_by` and `held`), whatever the backend.
 
 Run `tasks-axi --help` for the command list, or `tasks-axi <command> --help` for per-command usage.
 
@@ -285,6 +286,9 @@ Each lane maps onto a state, and lanes that keep a row out of dispatch map onto 
 A project `.tasks.toml` may select the backend but not the URL, because the URL decides where the token goes.
 The hold reason is `options_json.ask`, else `options_json.note`, else the lane.
 Every Fleet Tasks column the model has no field for (lane, domain, owner, due date, options, proof, claim) is in `meta`, which `--json` output carries.
+`add --meta <key>=<value>` (repeatable) sets one of those columns at create time: `domain`, `owner`, `effort_class`, `dedupe_key`, `brain_slug`, `wake_at`, `due_at`, `expires_at`, `batch_tag`, `asked_person`, `asked_ref` or `options_json`; a value that opens with `{` or `[` is parsed as JSON.
+So `add <id> "<title>" --kind captain --meta 'options_json={"ask":"…","options":["A","B"],"recommended":"A"}'` files a captain call with its choices, which the server puts in the `captain` lane.
+The markdown backend stores no such columns, so it refuses `--meta`.
 
 Writes use only the API's own routes: `add` creates the row (and its `--blocked-by` edges), `start` claims it, `done` closes it (`--pr` / `--report` become its proof, `--note` its reason), `reopen` releases a claim, and `block` adds an edge.
 `start` prints the claim's `generation` once, as `(claim <generation>)` and in `--json` `meta.claim`; pass it back in `TASKS_AXI_FLEET_TASKS_CLAIM` to close or release that claim.

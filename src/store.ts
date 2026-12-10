@@ -36,6 +36,11 @@ export interface Capabilities {
   serverMintsIds: boolean;
   /** Supports the durable, receipt-gated public-followup state machine. */
   publicFollowups: boolean;
+  /**
+   * Backend-native fields `add --meta <key>=<value>` may set at create time
+   * (passed through `TaskInput.meta`). Empty when the backend stores none.
+   */
+  createMeta: readonly string[];
 }
 
 export interface PruneOptions {

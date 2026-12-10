@@ -15,6 +15,7 @@ import {
   claimGeneration,
   claimNote,
   listAfterWrite,
+  renderJson,
   renderMutation,
   stateLabel,
   taskToJson,
@@ -57,11 +58,13 @@ flags:
   --start (place in In flight) | --queue (place in Queued, default)
   --blocked-by <id> (repeatable, must exist), --pr <url>, --report <path>, --priority <0-4>
   --mint [--prefix <p>]   mint a slug-xx id from the title instead of passing one
+  --meta <key>=<value> (repeatable)   a backend-native field; a value opening with { or [ is JSON
   --json   print the resulting task as a JSON object
 examples:
   tasks-axi add lavish-foo-q9 "fix summary toggle" --kind ship --repo lavish-axi --start
   tasks-axi add fm-x "adopt lease" --blocked-by treehouse-lease-t4
-  tasks-axi add "quick note" --mint`;
+  tasks-axi add "quick note" --mint
+  tasks-axi add fm-call "pick a host" --kind captain --meta 'options_json={"ask":"A or B?"}' --backend fleet-tasks`;
 
 export const LIST_HELP = `usage: tasks-axi list [flags]
 flags:
@@ -69,13 +72,17 @@ flags:
   --limit <n>, --fields <a,b,c>  (extra: ${Object.keys(LIST_EXTRA_FIELDS)
     .sort()
     .join(", ")})
+  --json   print {count, total, tasks} with each matched task in full
 examples:
   tasks-axi list --state queued
   tasks-axi list --repo no-mistakes --fields blocked_by,created
   tasks-axi list --blocked`;
 
-export const SHOW_HELP = `usage: tasks-axi show <id> [--full]
+export const SHOW_HELP = `usage: tasks-axi show <id> [--full] [--json]
 aliases: view
+flags:
+  --full   show the whole body
+  --json   print {task} with the task in full
 examples:
   tasks-axi show homemux-h7
   tasks-axi show homemux-h7 --full`;
@@ -99,6 +106,54 @@ flags:
   --json   print the result as a JSON object
 examples:
   tasks-axi rm stale-task-q1`;
+
+/**
+ * `--meta <key>=<value>` pairs, checked against the backend's create-time
+ * fields. A value opening with `{` or `[` must be JSON; any other is a string.
+ */
+function parseMeta(
+  args: string[],
+  store: Store,
+): Record<string, unknown> | undefined {
+  const pairs = takeAllFlags(args, "--meta");
+  if (pairs.length === 0) return undefined;
+  const { backend, createMeta } = store.capabilities();
+  if (createMeta.length === 0) {
+    throw unsupported(
+      "add --meta (it stores no backend-native fields)",
+      backend,
+    );
+  }
+  const meta: Record<string, unknown> = {};
+  for (const pair of pairs) {
+    const eq = pair.indexOf("=");
+    const key = eq > 0 ? pair.slice(0, eq) : "";
+    if (!createMeta.includes(key)) {
+      throw new AxiError(
+        `--meta needs <key>=<value> with a key the ${backend} backend takes`,
+        "VALIDATION_ERROR",
+        [`Keys: ${createMeta.join(", ")}`],
+      );
+    }
+    if (key in meta) {
+      throw new AxiError(`--meta ${key} given twice`, "VALIDATION_ERROR");
+    }
+    const raw = pair.slice(eq + 1);
+    if (raw.startsWith("{") || raw.startsWith("[")) {
+      try {
+        meta[key] = JSON.parse(raw);
+      } catch {
+        throw new AxiError(
+          `--meta ${key} opens like JSON but does not parse`,
+          "VALIDATION_ERROR",
+        );
+      }
+    } else {
+      meta[key] = raw;
+    }
+  }
+  return meta;
+}
 
 function parseDeps(args: string[]): Dep[] {
   return takeAllFlags(args, "--blocked-by").map((id) => ({
@@ -251,6 +306,7 @@ export async function addCommand(
   const mint = takeBoolFlag(args, "--mint");
   const rawPrefix = takeFlag(args, "--prefix");
   const titleFlag = takeFlag(args, "--title");
+  const meta = parseMeta(args, store);
 
   if (start && queue) {
     throw new AxiError(
@@ -343,6 +399,7 @@ export async function addCommand(
   if (repo) input.repo = repo;
   if (body !== undefined) input.body = body;
   if (priority !== undefined) input.priority = priority;
+  if (meta) input.meta = meta;
 
   const task = await store.create(input);
   const all = await listAfterWrite(store, task);
@@ -391,6 +448,7 @@ export async function listCommand(
     takeFlag(args, "--kind"),
   );
   const onlyBlocked = takeBoolFlag(args, "--blocked");
+  const json = takeBoolFlag(args, "--json");
   const limit = parseOptionalNonNegativeIntegerFlag(
     "--limit",
     takeFlag(args, "--limit"),
@@ -418,6 +476,13 @@ export async function listCommand(
   const items =
     limit !== undefined && limit >= 0 ? matched.slice(0, limit) : matched;
   const isEmpty = total === 0;
+  if (json) {
+    return renderJson({
+      count: items.length,
+      total,
+      tasks: items.map((t) => taskToJson(t, all)),
+    });
+  }
 
   const countLine = formatCountLine({
     count: items.length,
@@ -473,6 +538,7 @@ export async function showCommand(
   const { store } = requireCtx(context);
   const args = [...rawArgs];
   const full = takeBoolFlag(args, "--full");
+  const json = takeBoolFlag(args, "--json");
   const positionals = requirePositionals(args, 1, 1, SHOW_HELP.split("\n")[0]);
   const id = requireId(positionals[0], "id");
 
@@ -481,6 +547,7 @@ export async function showCommand(
 
   const all = (await store.list({})).items;
   const isBlocked = blockedIds(all).has(id);
+  if (json) return renderJson({ task: taskToJson(task, all) });
 
   const blocks = [renderTaskDetail(task, all, full)];
   const help =

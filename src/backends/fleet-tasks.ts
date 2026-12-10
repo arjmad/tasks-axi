@@ -466,6 +466,7 @@ export class FleetTasksStore implements Store {
       customStates: true,
       serverMintsIds: false,
       publicFollowups: false,
+      createMeta: META_INPUTS,
     };
   }
 

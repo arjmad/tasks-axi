@@ -198,7 +198,8 @@ class StubFleetTasks {
       if (this.rows.has(id))
         return fail(409, "duplicate_id", `task id already exists: ${id}`);
       let lane = typeof input.lane === "string" ? input.lane : "inbox";
-      if (input.owner === "arjun" && lane === "inbox") lane = "captain";
+      const captain = input.owner === "arjun" || input.kind === "captain";
+      if (captain && lane === "inbox") lane = "captain";
       if (input.wake_at && lane !== "captain") lane = "scheduled";
       if (input.start_active) lane = "active";
       const row = this.row({
@@ -209,7 +210,12 @@ class StubFleetTasks {
         kind: typeof input.kind === "string" ? input.kind : "task",
         repo: typeof input.repo === "string" ? input.repo : null,
         priority: typeof input.priority === "string" ? input.priority : "p2",
-        owner: typeof input.owner === "string" ? input.owner : "fleet",
+        owner: captain
+          ? "arjun"
+          : typeof input.owner === "string"
+            ? input.owner
+            : "fleet",
+        domain: typeof input.domain === "string" ? input.domain : "fleet",
         wake_at: typeof input.wake_at === "string" ? input.wake_at : null,
         options_json: (input.options_json as Record<string, unknown>) ?? null,
       });
@@ -638,6 +644,121 @@ describe("fleet-tasks writes", () => {
     expect(dep.body).toEqual({
       depends_on_id: "blocker-1",
       rel_type: "blocks",
+    });
+  });
+
+  it("files a captain call with its choices through add --meta", async () => {
+    const options = {
+      tier: "arjun-only",
+      ask: "Which host?",
+      options: ["thor", "fafnir"],
+      recommended: "thor",
+      note: "the build box is full",
+    };
+    const out = await addCommand(
+      [
+        "call-1",
+        "Pick a build host",
+        "--kind",
+        "captain",
+        "--meta",
+        `options_json=${JSON.stringify(options)}`,
+        "--meta",
+        "domain=ecomills",
+        "--meta",
+        "due_at=2026-12-20",
+        "--json",
+      ],
+      ctxFor(),
+    );
+    const [create] = stub.writes();
+    expect(create.body).toEqual({
+      id: "call-1",
+      title: "Pick a build host",
+      kind: "captain",
+      domain: "ecomills",
+      due_at: "2026-12-20",
+      options_json: options,
+    });
+    const parsed = JSON.parse(out) as {
+      task: { hold: unknown; meta: Record<string, unknown> };
+    };
+    expect(parsed.task.hold).toEqual({
+      reason: "Which host?",
+      kind: "captain",
+      until: null,
+    });
+    expect(parsed.task.meta).toMatchObject({
+      lane: "captain",
+      owner: "arjun",
+      domain: "ecomills",
+      options_json: options,
+    });
+  });
+
+  it("refuses an --meta key or value it cannot send, before any write", async () => {
+    await expect(
+      addCommand(["x-1", "t", "--meta", "lane=ready"], ctxFor()),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    await expect(
+      addCommand(["x-1", "t", "--meta", "options_json={nope"], ctxFor()),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    await expect(
+      addCommand(
+        ["x-1", "t", "--meta", "domain=fleet", "--meta", "domain=kempf"],
+        ctxFor(),
+      ),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    expect(stub.writes()).toEqual([]);
+  });
+
+  it("reads rows in full with list --json and show --json", async () => {
+    stub.row({ id: "blocker-1", lane: "ready" });
+    stub.row({
+      id: "work-1",
+      lane: "ready",
+      body: "Owner: fleet",
+      domain: "kempf",
+    });
+    stub.row({
+      id: "call-1",
+      lane: "captain",
+      kind: "captain",
+      owner: "arjun",
+      options_json: { ask: "A or B?", options: ["A", "B"] },
+    });
+    stub.deps.push({
+      task_id: "work-1",
+      depends_on_id: "blocker-1",
+      rel_type: "blocks",
+    });
+    const listed = JSON.parse(await listCommand(["--json"], ctxFor())) as {
+      count: number;
+      total: number;
+      tasks: Record<string, unknown>[];
+    };
+    expect(listed.count).toBe(3);
+    expect(listed.total).toBe(3);
+    const byId = new Map(listed.tasks.map((t) => [t.id, t]));
+    expect(byId.get("work-1")).toMatchObject({
+      body: "Owner: fleet",
+      blocked: true,
+      blocked_by: ["blocker-1"],
+      held: false,
+      meta: { lane: "ready", domain: "kempf" },
+    });
+    expect(byId.get("call-1")).toMatchObject({
+      held: true,
+      hold: { reason: "A or B?", kind: "captain" },
+      meta: { options_json: { ask: "A or B?", options: ["A", "B"] } },
+    });
+    const shown = JSON.parse(
+      await showCommand(["work-1", "--json"], ctxFor()),
+    ) as { task: Record<string, unknown> };
+    expect(shown.task).toMatchObject({
+      id: "work-1",
+      deps: [{ type: "blocked-by", id: "blocker-1" }],
+      blocked: true,
     });
   });
 
