@@ -1263,8 +1263,9 @@ describe("fleet-tasks edits and holds", () => {
       { options_json: { note: "his call" }, owner: "arjun" },
     ]);
     const store = ctxFor().store;
+    // The new note, not the leftover question, is the hold's reason.
     expect((await store.get("a-1"))?.hold).toEqual({
-      reason: "kept",
+      reason: "wait for B",
       kind: "parked",
     });
     expect((await store.get("b-1"))?.hold).toEqual({
@@ -1318,10 +1319,45 @@ describe("fleet-tasks edits and holds", () => {
       () =>
         holdCommand(["call-1", "--reason", "x", "--kind", "parked"], ctxFor()),
       () => unholdCommand(["later-1"], ctxFor()),
+      () =>
+        holdCommand(
+          [
+            "call-1",
+            "--reason",
+            "x",
+            "--kind",
+            "captain",
+            "--until",
+            "2026-12-20",
+          ],
+          ctxFor(),
+        ),
+      () => doneCommand(["call-1", "--note", "closed"], ctxFor()),
     ]) {
       await expect(run()).rejects.toMatchObject({ code: "UNSUPPORTED" });
     }
     expect(stub.requests.filter((r) => r.method !== "GET")).toEqual([]);
+  });
+
+  it("re-holds a live captain call with a new reason, without a lane move", async () => {
+    stub.role = "superuser";
+    stub.row({
+      id: "call-1",
+      lane: "captain",
+      kind: "captain",
+      owner: "arjun",
+      options_json: { ask: "A or B?", note: "old" },
+    });
+    await holdCommand(
+      ["call-1", "--reason", "new reason", "--kind", "captain"],
+      ctxFor(),
+    );
+    expect(stub.writes()).toEqual([]);
+    const edits = stub.requests.filter((r) => r.method === "PATCH");
+    expect(edits.map((r) => r.body)).toEqual([
+      { options_json: { ask: "A or B?", note: "new reason" } },
+    ]);
+    expect(stub.rows.get("call-1")?.lane).toBe("captain");
   });
 
   it("refuses to hold a row in flight", async () => {

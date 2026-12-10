@@ -231,7 +231,12 @@ function isCaptainRow(row: FtRow): boolean {
 function holdOf(row: FtRow, today: string): Hold | undefined {
   if (!(row.lane in LANE_HOLD_FALLBACK)) return undefined;
   const opts = row.options_json ?? {};
-  const text = [opts.ask, opts.note].find(
+  // A captain call's reason is its question; any other hold's is the note
+  // `hold` wrote, so a leftover question never masks a newer hold.
+  const order = isCaptainRow(row)
+    ? [opts.ask, opts.note]
+    : [opts.note, opts.ask];
+  const text = order.find(
     (v): v is string => typeof v === "string" && v.trim() !== "",
   );
   const hold: Hold = { reason: text ?? LANE_HOLD_FALLBACK[row.lane] };
@@ -865,16 +870,18 @@ export class FleetTasksStore implements Store {
       }
     }
 
-    if (Object.keys(edit).length > 0) {
-      await this.request("PATCH", this.taskPath(id), edit);
-    }
-    // A row already in the hold's lane moves only to take a new wake date.
+    // The lane moves first: an edit that made the row captain-owned before a
+    // failed move would leave a row both hold verbs then refuse. A row already
+    // in the hold's lane moves only to take a new wake date.
     if (
       move &&
       (move.lane !== row.lane ||
         (move.wake_at !== undefined && move.wake_at !== row.wake_at))
     ) {
       await this.request("POST", this.taskPath(id, "lane"), move);
+    }
+    if (Object.keys(edit).length > 0) {
+      await this.request("PATCH", this.taskPath(id), edit);
     }
     if (changed.size === 0) return { task, changed: [] };
     return {
@@ -896,7 +903,14 @@ export class FleetTasksStore implements Store {
     if (CLOSED_LANES.has(row.lane)) {
       throw unsupported("holding a closed task", FLEET_TASKS_BACKEND);
     }
-    if (isCaptainRow(row)) {
+    // A live captain call may take a new reason, which stays a captain hold;
+    // deferring, lifting or re-kinding it is his answer, which needs his words.
+    const reasonOnly =
+      row.lane === "captain" &&
+      hold !== null &&
+      hold.kind === "captain" &&
+      !hold.until;
+    if (isCaptainRow(row) && !reasonOnly) {
       throw new AxiError(
         `Task "${row.id}" is a captain call; its hold changes only through his answer, with his words`,
         "UNSUPPORTED",
@@ -959,6 +973,13 @@ export class FleetTasksStore implements Store {
     }
 
     if (to === "done") {
+      if (isCaptainRow(current.task)) {
+        throw new AxiError(
+          `Task "${id}" is a captain call; it closes only through his answer, with his words`,
+          "UNSUPPORTED",
+          [`Record his answer with POST /api/tasks/${id}/answer`],
+        );
+      }
       const proof: Record<string, string> = {};
       if (opts.pr) proof.pr_url = requireTypedLink("pr", opts.pr);
       if (opts.report)
