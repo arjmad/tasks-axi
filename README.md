@@ -290,11 +290,15 @@ Every Fleet Tasks column the model has no field for (lane, domain, owner, due da
 So `add <id> "<title>" --kind captain --meta 'options_json={"ask":"…","options":["A","B"],"recommended":"A"}'` files a captain call with its choices, which the server puts in the `captain` lane.
 The markdown backend stores no such columns, so it refuses `--meta`.
 
-Writes use only the API's own routes: `add` creates the row (and its `--blocked-by` edges), `start` claims it, `done` closes it (`--pr` / `--report` become its proof, `--note` its reason), `reopen` releases a claim, and `block` adds an edge.
+Writes use only the API's own routes: `add` creates the row (and its `--blocked-by` edges), `start` claims it, `done` closes it (`--pr` / `--report` become its proof, `--note` its reason), `reopen` releases a claim, `block` adds an edge, `update` edits the row (`PATCH /api/tasks/:id`), and `hold` / `unhold` move its lane (`POST /api/tasks/:id/lane`).
+`update` sends the title, body, repo and priority, `--pr`/`--report` appended to the title, and `--meta <key>=<value>` for `owner`, `due_at`, `batch_tag`, `asked_person` or `options_json` (an empty value clears one); it cannot change the kind or archive a body.
+`hold` first records its reason (and kind, as `options_json.hold_kind`) in `options_json.note`, then moves the row: `--kind captain` to `captain` with owner `arjun`, a dated hold to `scheduled` with `wake_at`, any other to `parked`. `unhold` moves a held row, inbox rows included, to `ready` and drops that note.
+The server's role decides who may edit or move a lane; an operator token gets `FORBIDDEN`.
+A captain call (a captain-owned row) is answered only with his words through `POST /api/tasks/:id/answer`, so `hold` and `unhold` refuse one, as they refuse a closed row and a row in flight.
 `start` prints the claim's `generation` once, as `(claim <generation>)` and in `--json` `meta.claim`; pass it back in `TASKS_AXI_FLEET_TASKS_CLAIM` to close or release that claim.
 `start` on a row another worker holds a live lease on fails with `CONFLICT`; on this actor's own lease (`TASKS_AXI_FLEET_TASKS_ACTOR`) it is an idempotent `already`.
 The server decides the lane, so an operator's new row lands in `inbox` and reads as held.
-The API has no route to edit, delete or reopen a closed row, or to drop an edge, so `update`, `hold`, `unhold`, `unblock`, `rm`, `mv`, `prune`, `render`, `reopen` of a done row and public follow-ups fail with `UNSUPPORTED` before anything is written.
+The API has no route to delete or reopen a closed row, or to drop an edge, so `unblock`, `rm`, `mv`, `prune`, `render`, `reopen` of a done row and public follow-ups fail with `UNSUPPORTED` before anything is written.
 
 ## Development
 

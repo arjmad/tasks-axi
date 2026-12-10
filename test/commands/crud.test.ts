@@ -398,6 +398,9 @@ describe("crud commands", () => {
         await expect(
           addCommand(["meta-q1", "t", "--meta", "domain=fleet"], b.ctx),
         ).rejects.toMatchObject({ code: "UNSUPPORTED" });
+        await expect(
+          updateCommand(["multi-line-w8", "--meta", "due_at="], b.ctx),
+        ).rejects.toMatchObject({ code: "UNSUPPORTED" });
         expect(b.read()).toBe(before);
       } finally {
         b.cleanup();

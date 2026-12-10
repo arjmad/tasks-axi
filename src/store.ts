@@ -41,6 +41,8 @@ export interface Capabilities {
    * (passed through `TaskInput.meta`). Empty when the backend stores none.
    */
   createMeta: readonly string[];
+  /** Backend-native fields `update --meta <key>=<value>` may change. */
+  updateMeta: readonly string[];
 }
 
 export interface PruneOptions {

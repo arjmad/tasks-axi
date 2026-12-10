@@ -93,6 +93,7 @@ flags:
   --title <text>, --body <text> or --body-file <path>
   --archive-body   with --body/--body-file, archive the previous body
   --repo <name>, --kind <name>, --priority <0-4>, --pr <url>, --report <path>
+  --meta <key>=<value> (repeatable)   a backend-native field; empty clears it, { or [ is JSON
   --json   print the resulting task as a JSON object
 examples:
   tasks-axi show nm-release-validation --full
@@ -108,19 +109,23 @@ examples:
   tasks-axi rm stale-task-q1`;
 
 /**
- * `--meta <key>=<value>` pairs, checked against the backend's create-time
- * fields. A value opening with `{` or `[` must be JSON; any other is a string.
+ * `--meta <key>=<value>` pairs, checked against the backend fields the verb
+ * may set. A value opening with `{` or `[` must be JSON; any other is a
+ * string. On `update` an empty value clears the field (null).
  */
 function parseMeta(
   args: string[],
   store: Store,
+  verb: "add" | "update",
 ): Record<string, unknown> | undefined {
   const pairs = takeAllFlags(args, "--meta");
   if (pairs.length === 0) return undefined;
-  const { backend, createMeta } = store.capabilities();
+  const caps = store.capabilities();
+  const backend = caps.backend;
+  const createMeta = verb === "add" ? caps.createMeta : caps.updateMeta;
   if (createMeta.length === 0) {
     throw unsupported(
-      "add --meta (it stores no backend-native fields)",
+      `${verb} --meta (it stores no backend-native fields)`,
       backend,
     );
   }
@@ -139,7 +144,9 @@ function parseMeta(
       throw new AxiError(`--meta ${key} given twice`, "VALIDATION_ERROR");
     }
     const raw = pair.slice(eq + 1);
-    if (raw.startsWith("{") || raw.startsWith("[")) {
+    if (raw === "" && verb === "update") {
+      meta[key] = null;
+    } else if (raw.startsWith("{") || raw.startsWith("[")) {
       try {
         meta[key] = JSON.parse(raw);
       } catch {
@@ -306,7 +313,7 @@ export async function addCommand(
   const mint = takeBoolFlag(args, "--mint");
   const rawPrefix = takeFlag(args, "--prefix");
   const titleFlag = takeFlag(args, "--title");
-  const meta = parseMeta(args, store);
+  const meta = parseMeta(args, store, "add");
 
   if (start && queue) {
     throw new AxiError(
@@ -585,6 +592,7 @@ export async function updateCommand(
   const priority = parsePriority(takeFlag(args, "--priority"));
   const pr = takeFlag(args, "--pr");
   const report = takeFlag(args, "--report");
+  const meta = parseMeta(args, store, "update");
   const positionals = requirePositionals(
     args,
     1,
@@ -623,6 +631,7 @@ export async function updateCommand(
   if (priority !== undefined) patch.priority = priority;
   const addLinks = parseLinks(pr, report);
   if (addLinks.length > 0) patch.addLinks = addLinks;
+  if (meta) patch.meta = meta;
 
   if (Object.keys(patch).length === 0) {
     throw new AxiError("Nothing to update", "VALIDATION_ERROR", [

@@ -16,6 +16,7 @@ import {
   listCommand,
   rmCommand,
   showCommand,
+  updateCommand,
 } from "../../src/commands/crud.js";
 import { publicFollowupCommand } from "../../src/commands/public-followup.js";
 import {
@@ -26,6 +27,7 @@ import {
   reopenCommand,
   startCommand,
   unblockCommand,
+  unholdCommand,
 } from "../../src/commands/state.js";
 import type { TasksContext } from "../../src/context.js";
 import { resolveTasksContext } from "../../src/context.js";
@@ -82,6 +84,8 @@ class StubFleetTasks {
   stallBody = false;
   /** Fail every POST /deps with a 500 while set. */
   failDeps = false;
+  /** The caller's role: an operator may not edit rows or move lanes. */
+  role: "operator" | "superuser" = "operator";
   private server!: Server;
   private seq = 0;
   url = "";
@@ -244,8 +248,52 @@ class StubFleetTasks {
       });
     }
 
+    if (req.method === "PATCH" && parts.length === 3) {
+      if (this.role !== "superuser") {
+        return fail(403, "superuser_only", "only superuser may edit a row");
+      }
+      const edit = body ?? {};
+      for (const key of [
+        "title",
+        "body",
+        "priority",
+        "repo",
+        "owner",
+        "options_json",
+      ] as const) {
+        if (key in edit)
+          (row as unknown as Record<string, unknown>)[key] = edit[key];
+      }
+      for (const key of ["due_at", "batch_tag", "asked_person"]) {
+        if (key in edit)
+          (row as unknown as Record<string, unknown>)[key] = edit[key];
+      }
+      return send(200, { task: row });
+    }
+
     const action = parts[3];
     const input = body ?? {};
+    if (action === "lane") {
+      if (this.role !== "superuser") {
+        return fail(
+          403,
+          "gardener_only",
+          "only gardener or captain role may move lanes directly",
+        );
+      }
+      if (input.expected_lane && input.expected_lane !== row.lane) {
+        return fail(409, "lane_mismatch", `task ${row.id} is in ${row.lane}`);
+      }
+      const lane = String(input.lane);
+      if (lane === "scheduled") {
+        if (!input.wake_at && !row.wake_at)
+          return fail(400, "wake_at_required", "wake_at required");
+        if (input.wake_at) row.wake_at = String(input.wake_at);
+      }
+      if (lane === "captain") row.owner = "arjun";
+      row.lane = lane;
+      return send(200, { task: row });
+    }
     if (action === "claim") {
       const held = this.claims.get(row.id);
       if (held && Date.parse(held.lease_expires_at) <= NOW) {
@@ -1085,17 +1133,209 @@ describe("fleet-tasks writes", () => {
     });
     const ctx = ctxFor();
     const refusals = [
-      () => holdCommand(["a-1", "--reason", "wait", "--kind", "parked"], ctx),
       () => unblockCommand(["a-1", "--by", "b-1"], ctx),
       () => rmCommand(["a-1"], ctx),
       () => mvCommand(["a-1", "--to", "/nonexistent/other.md"], ctx),
-      () => ctx.store.update("a-1", { title: "new" }),
+      () => ctx.store.update("a-1", { kind: "ship" }),
       () => publicFollowupCommand(["list"], ctx),
     ];
     for (const run of refusals) {
       await expect(run()).rejects.toMatchObject({ code: "UNSUPPORTED" });
     }
     expect(stub.writes()).toEqual([]);
+  });
+});
+
+describe("fleet-tasks edits and holds", () => {
+  it("leaves edits and lane moves to the server's role", async () => {
+    stub.row({ id: "a-1" });
+    const ctx = ctxFor();
+    await expect(
+      holdCommand(["a-1", "--reason", "wait", "--kind", "parked"], ctx),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(
+      updateCommand(["a-1", "--title", "new"], ctx),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(stub.rows.get("a-1")?.lane).toBe("ready");
+  });
+
+  it("edits fields and columns through PATCH", async () => {
+    stub.role = "superuser";
+    const seeded = stub.row({ id: "a-1", body: "old", priority: "p2" });
+    (seeded as unknown as Record<string, unknown>).batch_tag = "b1";
+    const out = JSON.parse(
+      await updateCommand(
+        [
+          "a-1",
+          "--title",
+          "renamed",
+          "--body",
+          "Owner: fleet",
+          "--priority",
+          "1",
+          "--repo",
+          "apps",
+          "--meta",
+          "due_at=2026-12-20",
+          "--meta",
+          "batch_tag=",
+          "--meta",
+          'options_json={"ask":"A?"}',
+          "--json",
+        ],
+        ctxFor(),
+      ),
+    ) as { changed: string[]; task: { title: string; body: string } };
+    const [edit] = stub.requests.filter((r) => r.method === "PATCH");
+    expect(edit.url).toBe("/api/tasks/a-1");
+    expect(edit.body).toEqual({
+      title: "renamed",
+      body: "Owner: fleet",
+      repo: "apps",
+      priority: "p1",
+      due_at: "2026-12-20",
+      batch_tag: null,
+      options_json: { ask: "A?" },
+    });
+    expect(out.changed).toEqual(["title", "body", "repo", "priority", "meta"]);
+    expect(out.task).toMatchObject({ title: "renamed", body: "Owner: fleet" });
+  });
+
+  it("is idempotent when an edit changes nothing", async () => {
+    stub.role = "superuser";
+    stub.row({ id: "a-1", title: "same" });
+    const out = await updateCommand(["a-1", "--title", "same"], ctxFor());
+    expect(out).toContain("already");
+    expect(stub.requests.filter((r) => r.method !== "GET")).toEqual([]);
+  });
+
+  it("holds a row by moving its lane, after recording the reason", async () => {
+    stub.role = "superuser";
+    stub.row({ id: "a-1", options_json: { ask: "kept" } });
+    stub.row({ id: "b-1" });
+    stub.row({ id: "c-1" });
+    await holdCommand(
+      ["a-1", "--reason", "wait for B", "--kind", "parked"],
+      ctxFor(),
+    );
+    await holdCommand(
+      [
+        "b-1",
+        "--reason",
+        "vendor",
+        "--kind",
+        "external",
+        "--until",
+        "2026-12-20",
+      ],
+      ctxFor(),
+    );
+    await holdCommand(
+      ["c-1", "--reason", "his call", "--kind", "captain"],
+      ctxFor(),
+    );
+    const moves = stub.writes().map((r) => [r.url, r.body]);
+    expect(moves).toEqual([
+      [
+        "/api/tasks/a-1/lane",
+        { lane: "parked", expected_lane: "ready", reason: "wait for B" },
+      ],
+      [
+        "/api/tasks/b-1/lane",
+        {
+          lane: "scheduled",
+          expected_lane: "ready",
+          reason: "vendor",
+          wake_at: new Date("2026-12-20T00:00:00").toISOString(),
+        },
+      ],
+      [
+        "/api/tasks/c-1/lane",
+        { lane: "captain", expected_lane: "ready", reason: "his call" },
+      ],
+    ]);
+    const edits = stub.requests
+      .filter((r) => r.method === "PATCH")
+      .map((r) => r.body);
+    expect(edits).toEqual([
+      { options_json: { ask: "kept", note: "wait for B" } },
+      { options_json: { note: "vendor", hold_kind: "external" } },
+      { options_json: { note: "his call" }, owner: "arjun" },
+    ]);
+    const store = ctxFor().store;
+    expect((await store.get("a-1"))?.hold).toEqual({
+      reason: "kept",
+      kind: "parked",
+    });
+    expect((await store.get("b-1"))?.hold).toEqual({
+      reason: "vendor",
+      kind: "external",
+      until: "2026-12-20",
+    });
+    expect((await store.get("c-1"))?.hold).toEqual({
+      reason: "his call",
+      kind: "captain",
+    });
+  });
+
+  it("unholds a parked or inbox row into ready, dropping the hold note", async () => {
+    stub.role = "superuser";
+    stub.row({
+      id: "a-1",
+      lane: "parked",
+      options_json: { note: "wait", hold_kind: "load" },
+    });
+    stub.row({ id: "n-1", lane: "inbox", kind: "noticed" });
+    await unholdCommand(["a-1"], ctxFor());
+    await unholdCommand(["n-1"], ctxFor());
+    expect(stub.rows.get("a-1")).toMatchObject({
+      lane: "ready",
+      options_json: null,
+    });
+    expect(stub.rows.get("n-1")?.lane).toBe("ready");
+    expect(stub.writes().map((r) => r.body)).toEqual([
+      { lane: "ready", expected_lane: "parked", reason: "unhold" },
+      { lane: "ready", expected_lane: "inbox", reason: "unhold" },
+    ]);
+  });
+
+  it("refuses to hold or unhold a captain call, before any write", async () => {
+    stub.role = "superuser";
+    stub.row({
+      id: "call-1",
+      lane: "captain",
+      kind: "captain",
+      owner: "arjun",
+    });
+    stub.row({
+      id: "later-1",
+      lane: "scheduled",
+      owner: "arjun",
+      wake_at: localNoon("2026-12-20"),
+    });
+    for (const run of [
+      () => unholdCommand(["call-1"], ctxFor()),
+      () =>
+        holdCommand(["call-1", "--reason", "x", "--kind", "parked"], ctxFor()),
+      () => unholdCommand(["later-1"], ctxFor()),
+    ]) {
+      await expect(run()).rejects.toMatchObject({ code: "UNSUPPORTED" });
+    }
+    expect(stub.requests.filter((r) => r.method !== "GET")).toEqual([]);
+  });
+
+  it("refuses to hold a row in flight", async () => {
+    stub.role = "superuser";
+    stub.row({ id: "a-1", lane: "active" });
+    stub.claims.set("a-1", {
+      task_id: "a-1",
+      claimed_by: "tester",
+      generation: "g",
+      lease_expires_at: "2026-12-10T13:00:00.000Z",
+    });
+    await expect(
+      holdCommand(["a-1", "--reason", "x", "--kind", "parked"], ctxFor()),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
   });
 });
 
