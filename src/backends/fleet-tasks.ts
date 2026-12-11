@@ -50,8 +50,11 @@ import { deriveLinks } from "./markdown-grammar.js";
  * `unhold`. The server's role decides which of them a token may use: the
  * edit and the lane move need a role above operator. A captain call's hold
  * changes only through its answer route, which needs his words, so `hold`
- * and `unhold` refuse a captain-owned row. The API has no route to delete a
- * row, drop an edge or reopen a closed row, so those verbs return a
+ * and `unhold` refuse a captain-owned row. An idea is the captain's build or
+ * skip, so a superuser token closes one (`done`) or lifts its inbox hold
+ * (`unhold`) only with his words: `--words-file` carries them as the
+ * `captain_words` of the done or lane-move call. The API has no route to
+ * delete a row, drop an edge or reopen a closed row, so those verbs return a
  * structured UNSUPPORTED error before any write.
  */
 
@@ -959,6 +962,7 @@ export class FleetTasksStore implements Store {
     let move: Record<string, unknown> | undefined;
     if (patch.hold !== undefined) {
       move = this.holdMove(row, task, patch.hold);
+      if (move && patch.captainWords) move.captain_words = patch.captainWords;
       if (move) {
         const placement = patch.hold ? holdPlacement(patch.hold) : undefined;
         const options = optionsWithHold(
@@ -1104,6 +1108,7 @@ export class FleetTasksStore implements Store {
       const payload: Record<string, unknown> = { expected_lane: lane };
       if (Object.keys(proof).length > 0) payload.proof = proof;
       if (opts.note) payload.reason = opts.note;
+      if (opts.captainWords) payload.captain_words = opts.captainWords;
       if (this.claimGeneration) payload.generation = this.claimGeneration;
       await this.request("POST", this.taskPath(id, "done"), payload);
       return this.toTask(await this.requireShow(id));

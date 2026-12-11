@@ -41,6 +41,31 @@ describe("state commands", () => {
     }
   });
 
+  it("refuses done and unhold --words-file on markdown, before any write", async () => {
+    const b = makeBacklog();
+    try {
+      const words = join(b.dir, "words.txt");
+      writeFileSync(words, "Skip it.\n");
+      await holdCommand(
+        ["cert-cleanup", "--reason", "awaiting triage", "--kind", "external"],
+        b.ctx,
+      );
+      const before = b.read();
+      for (const run of [
+        () => doneCommand(["cert-cleanup", "--words-file", words], b.ctx),
+        () => unholdCommand(["cert-cleanup", "--words-file", words], b.ctx),
+      ]) {
+        await expect(run()).rejects.toMatchObject({
+          code: "UNSUPPORTED",
+          message: expect.stringContaining("--words-file"),
+        });
+      }
+      expect(b.read()).toBe(before);
+    } finally {
+      b.cleanup();
+    }
+  });
+
   describe("start", () => {
     it("moves a task to in_flight", async () => {
       const b = makeBacklog();

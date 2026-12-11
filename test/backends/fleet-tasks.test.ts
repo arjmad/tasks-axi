@@ -131,6 +131,20 @@ class StubFleetTasks {
     await new Promise<void>((resolve) => this.server.close(() => resolve()));
   }
 
+  /** A superuser's write to an idea that carries none of his words. */
+  private ideaNeedsWords(
+    row: StubRow,
+    input: Record<string, unknown>,
+  ): boolean {
+    return (
+      this.role === "superuser" &&
+      row.kind === "idea" &&
+      !(
+        typeof input.captain_words === "string" && input.captain_words.trim()
+      )
+    );
+  }
+
   private blockedBy(id: string): string[] {
     return this.deps
       .filter((d) => d.task_id === id && d.rel_type === "blocks")
@@ -339,6 +353,16 @@ class StubFleetTasks {
         return fail(409, "lane_mismatch", `task ${row.id} is in ${row.lane}`);
       }
       const lane = String(input.lane);
+      // Apps' Ideas rule (policy.js assertCanMoveLane): a superuser closes an
+      // idea, or readies one he has not approved, only with his words.
+      const unapproved =
+        row.lane === "inbox" || row.options_json?.wake_lane === "inbox";
+      if (
+        this.ideaNeedsWords(row, input) &&
+        (["done", "dropped"].includes(lane) || (lane === "ready" && unapproved))
+      ) {
+        return fail(400, "captain_words_required", "captain_words required");
+      }
       if (lane === "scheduled") {
         if (!input.wake_at && !row.wake_at)
           return fail(400, "wake_at_required", "wake_at required");
@@ -397,12 +421,20 @@ class StubFleetTasks {
       if (input.expected_lane && input.expected_lane !== row.lane) {
         return fail(409, "lane_mismatch", `task ${row.id} is in ${row.lane}`);
       }
+      // Apps' Ideas rule (policy.js assertCanClose): a superuser closes an
+      // idea only with his words, which the close proof records.
+      if (this.ideaNeedsWords(row, input)) {
+        return fail(400, "captain_words_required", "captain_words required");
+      }
       this.claims.delete(row.id);
       row.lane = "done";
       row.closed_at = localNoon("2026-12-10");
       row.proof_json = {
         ...((input.proof as Record<string, unknown>) ?? {}),
         ...(input.reason ? { reason: input.reason } : {}),
+        ...(row.kind === "idea" && typeof input.captain_words === "string"
+          ? { captain_words: input.captain_words }
+          : {}),
       };
       return send(200, { task: row });
     }
@@ -1668,6 +1700,100 @@ describe("fleet-tasks captain answers", () => {
       code: "UNSUPPORTED",
       suggestions: [expect.stringContaining("tasks-axi answer c-1")],
     });
+  });
+
+  it("keeps a captain call refused even with his words, naming answer", async () => {
+    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
+    for (const run of [
+      () => doneCommand(["c-1", "--words-file", words], ctxFor()),
+      () => unholdCommand(["c-1", "--words-file", words], ctxFor()),
+    ]) {
+      await expect(run()).rejects.toMatchObject({
+        code: "UNSUPPORTED",
+        suggestions: [expect.stringContaining("tasks-axi answer c-1")],
+      });
+    }
+    expect(stub.rows.get("c-1")?.lane).toBe("captain");
+  });
+});
+
+describe("fleet-tasks idea answers relayed with his words", () => {
+  let dir: string;
+  let words: string;
+  beforeEach(() => {
+    stub.role = "superuser";
+    dir = mkdtempSync(join(tmpdir(), "tasks-axi-idea-words-"));
+    words = join(dir, "words.txt");
+    writeFileSync(words, "Skip it, not worth it.\n");
+  });
+  const posts = (action: string) =>
+    stub.requests.filter(
+      (r) => r.method === "POST" && r.url.endsWith(`/${action}`),
+    );
+
+  it("closes an inbox idea with done --words-file, carrying his words", async () => {
+    stub.row({ id: "idea-1", lane: "inbox", kind: "idea" });
+    // Without his words the superuser's close is refused (the Ideas rule).
+    await expect(doneCommand(["idea-1"], ctxFor())).rejects.toMatchObject({
+      code: "VALIDATION_ERROR",
+      message: expect.stringContaining("captain_words_required"),
+    });
+    const out = JSON.parse(
+      await doneCommand(["idea-1", "--words-file", words, "--json"], ctxFor()),
+    ) as { task: { state: string } };
+    expect(out.task.state).toBe("done");
+    expect(posts("done").at(-1)?.body).toEqual({
+      expected_lane: "inbox",
+      captain_words: "Skip it, not worth it.",
+    });
+    expect(stub.rows.get("idea-1")?.proof_json).toMatchObject({
+      captain_words: "Skip it, not worth it.",
+    });
+    // A retried relay of the same close is already done, with no new write.
+    const again = await doneCommand(
+      ["idea-1", "--words-file", words],
+      ctxFor(),
+    );
+    expect(again).toContain("already");
+    expect(posts("done")).toHaveLength(2);
+  });
+
+  it("readies an inbox idea with unhold --words-file, carrying his words", async () => {
+    stub.row({ id: "idea-2", lane: "inbox", kind: "idea" });
+    await expect(unholdCommand(["idea-2"], ctxFor())).rejects.toMatchObject({
+      code: "VALIDATION_ERROR",
+      message: expect.stringContaining("captain_words_required"),
+    });
+    expect(stub.rows.get("idea-2")?.lane).toBe("inbox");
+    writeFileSync(words, "Build it.\n");
+    const out = await unholdCommand(
+      ["idea-2", "--words-file", words],
+      ctxFor(),
+    );
+    expect(out).toContain("ok: unhold idea-2 -> cleared");
+    expect(stub.rows.get("idea-2")?.lane).toBe("ready");
+    expect(posts("lane").at(-1)?.body).toEqual({
+      lane: "ready",
+      expected_lane: "inbox",
+      reason: "unhold",
+      captain_words: "Build it.",
+    });
+  });
+
+  it("refuses an empty --words-file before any write", async () => {
+    stub.row({ id: "idea-3", lane: "inbox", kind: "idea" });
+    const empty = join(dir, "empty.txt");
+    writeFileSync(empty, " \n");
+    for (const run of [
+      () => doneCommand(["idea-3", "--words-file", empty], ctxFor()),
+      () => unholdCommand(["idea-3", "--words-file", empty], ctxFor()),
+      () =>
+        doneCommand(["idea-3", "--words-file", join(dir, "none")], ctxFor()),
+    ]) {
+      await expect(run()).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    }
+    expect(posts("done")).toEqual([]);
+    expect(posts("lane")).toEqual([]);
   });
 });
 
