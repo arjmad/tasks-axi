@@ -1533,6 +1533,50 @@ describe("fleet-tasks captain answers", () => {
     ]);
   });
 
+  it("takes a retried relay of an answer the store already took as done", async () => {
+    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
+    stub.row({ id: "c-2", lane: "captain", kind: "captain", owner: "arjun" });
+    stub.row({ id: "c-3", lane: "captain", kind: "captain", owner: "arjun" });
+    const close = ["c-1", "--words-file", words, "--decision", "Ship"];
+    const release = [
+      "c-2",
+      "--words-file",
+      words,
+      "--decision",
+      "Fleet",
+      "--release",
+    ];
+    const defer = [
+      "c-3",
+      "--words-file",
+      words,
+      "--decision",
+      "Later",
+      "--until",
+      "2026-12-20",
+    ];
+    for (const args of [close, release, defer]) {
+      await answerCommand(args, ctxFor());
+      expect(await answerCommand(args, ctxFor())).toContain("already");
+    }
+    expect(answers()).toHaveLength(3);
+    // Other words on a closed call are still refused.
+    writeFileSync(words, "Actually, wait.\n");
+    await expect(answerCommand(close, ctxFor())).rejects.toMatchObject({
+      code: "CONFLICT",
+    });
+  });
+
+  it("names answer, not unhold, after a captain hold", async () => {
+    stub.row({ id: "c-1" });
+    const out = await holdCommand(
+      ["c-1", "--reason", "his call", "--kind", "captain"],
+      ctxFor(),
+    );
+    expect(out).toContain("tasks-axi answer c-1 --words-file");
+    expect(out).not.toContain("tasks-axi unhold c-1");
+  });
+
   it("releases and defers through the answer route", async () => {
     stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
     stub.row({ id: "c-2", lane: "captain", kind: "captain", owner: "arjun" });

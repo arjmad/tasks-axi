@@ -228,6 +228,16 @@ function priorityOf(value: string | null | undefined): number | undefined {
   return m ? Number(m[1]) : undefined;
 }
 
+/** Whether the row already shows <answer>: his words stored and its lane. */
+function answerApplied(row: FtRow, answer: CaptainAnswer): boolean {
+  if (row.proof_json?.captain_words !== answer.words) return false;
+  if (answer.action === "close") return row.lane === "done";
+  if (answer.action === "release") {
+    return !CLOSED_LANES.has(row.lane) && !isCaptainRow(row);
+  }
+  return row.lane === "scheduled" && dateOf(row.wake_at) === answer.until;
+}
+
 function isCaptainRow(row: FtRow): boolean {
   return (
     row.lane === "captain" || row.kind === "captain" || row.owner === "arjun"
@@ -591,8 +601,15 @@ export class FleetTasksStore implements Store {
    * back in ready as fleet work, and `defer` schedules it to come back to him
    * at local midnight on `until`.
    */
-  async answer(id: string, answer: CaptainAnswer): Promise<Task> {
+  async answer(
+    id: string,
+    answer: CaptainAnswer,
+  ): Promise<{ task: Task; already: boolean }> {
     const current = await this.requireShow(id);
+    // A retried relay whose answer the store already took is a no-op.
+    if (answerApplied(current.task, answer)) {
+      return { task: this.toTask(current), already: true };
+    }
     if (CLOSED_LANES.has(current.task.lane)) {
       throw new AxiError(
         `Task "${id}" is already ${current.task.lane}`,
@@ -623,7 +640,7 @@ export class FleetTasksStore implements Store {
       payload.wake_at = new Date(`${answer.until}T00:00:00`).toISOString();
     }
     await this.request("POST", this.taskPath(id, "answer"), payload);
-    return this.toTask(await this.requireShow(id));
+    return { task: this.toTask(await this.requireShow(id)), already: false };
   }
 
   // -------------------------------------------------------------------------
@@ -971,7 +988,8 @@ export class FleetTasksStore implements Store {
     if (
       move &&
       (move.lane !== row.lane ||
-        (move.wake_at !== undefined && move.wake_at !== row.wake_at))
+        (move.wake_at !== undefined &&
+          Date.parse(String(move.wake_at)) !== Date.parse(row.wake_at ?? "")))
     ) {
       await this.request("POST", this.taskPath(id, "lane"), move);
     }

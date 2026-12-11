@@ -116,5 +116,9 @@ export interface Store {
   /** Normalize the persisted view (markdown: rewrite every item canonically). */
   render?(): Promise<number>;
   /** Record a captain call's answer (capability-gated: `answers`). */
-  answer?(id: string, answer: CaptainAnswer): Promise<Task>;
+  /** `already` when the row already shows this answer (a retried relay). */
+  answer?(
+    id: string,
+    answer: CaptainAnswer,
+  ): Promise<{ task: Task; already: boolean }>;
 }

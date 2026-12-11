@@ -527,6 +527,8 @@ export async function holdCommand(
         : getSuggestions({
             action: "hold",
             id,
+            captainAnswer:
+              task.hold?.kind === "captain" && store.capabilities().answers,
             globals: context?.suggestionGlobals,
           }),
   });

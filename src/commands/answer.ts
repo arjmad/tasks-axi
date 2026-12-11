@@ -100,7 +100,7 @@ export async function answerCommand(
     : until !== undefined
       ? "defer"
       : "close";
-  const task = await store.answer(id, {
+  const { task, already } = await store.answer(id, {
     decision,
     words,
     action,
@@ -115,12 +115,15 @@ export async function answerCommand(
         : `deferred until ${until}`;
   return renderMutation({
     json,
-    confirm: `answer ${id} -> ${outcome}`,
-    already: false,
+    confirm: already
+      ? `answer ${id} already ${outcome}`
+      : `answer ${id} -> ${outcome}`,
+    already,
     jsonPayload: {
       ok: true,
       action: "answer",
       answer: action,
+      ...(already ? { already: true } : {}),
       task: taskToJson(task, all),
     },
     suggestions: [],
