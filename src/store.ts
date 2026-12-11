@@ -50,6 +50,13 @@ export interface Capabilities {
    * through `done` and `unhold` instead, and refuses `--words-file`.
    */
   answers: boolean;
+  /**
+   * Is a hold a server-side placement the read model cannot fully show (a
+   * Fleet Tasks lane, whose passed wake date reads as no date)? Then `hold`
+   * always asks the backend, and answers `already` only when its update
+   * changed nothing.
+   */
+  serverHolds: boolean;
 }
 
 /** How a captain call's answer leaves the row. */

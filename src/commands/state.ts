@@ -558,8 +558,16 @@ export async function holdCommand(
     ...(kind !== undefined ? { kind } : {}),
     ...(until !== undefined ? { until } : {}),
   };
-  const already = sameHold(current.hold, hold);
-  const task = already ? current : (await store.update(id, { hold })).task;
+  let already: boolean;
+  let task: Task;
+  if (store.capabilities().serverHolds) {
+    const result = await store.update(id, { hold });
+    task = result.task;
+    already = result.changed.length === 0;
+  } else {
+    already = sameHold(current.hold, hold);
+    task = already ? current : (await store.update(id, { hold })).task;
+  }
   const all = (await store.list({})).items;
   return renderMutation({
     json,

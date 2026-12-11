@@ -630,6 +630,7 @@ export class FleetTasksStore implements Store {
       createMeta: META_INPUTS,
       updateMeta: META_EDITS,
       answers: true,
+      serverHolds: true,
     };
   }
 
@@ -1005,11 +1006,22 @@ export class FleetTasksStore implements Store {
 
     // A hold is a lane: the edit carries its reason and kind in options_json
     // (and the owner for a captain hold), then the lane move places the row.
+    // The lane moves first: an edit that made the row captain-owned before a
+    // failed move would leave a row both hold verbs then refuse. A row already
+    // in the hold's lane moves only to take a new wake date.
     let move: Record<string, unknown> | undefined;
+    let laneMoves = false;
     if (patch.hold !== undefined) {
       move = this.holdMove(row, task, patch.hold);
       if (move && patch.captainWords) move.captain_words = patch.captainWords;
       if (move) {
+        laneMoves =
+          move.lane !== row.lane ||
+          (move.wake_at !== undefined &&
+            Date.parse(String(move.wake_at)) !== Date.parse(row.wake_at ?? ""));
+        // Only a write is a change, so a hold already in place, lane and
+        // options both, reports none (the CLI's `already`).
+        let holdWrites = laneMoves;
         const placement = patch.hold ? holdPlacement(patch.hold) : undefined;
         const options = optionsWithHold(
           (edit.options_json ?? row.options_json) as
@@ -1024,23 +1036,17 @@ export class FleetTasksStore implements Store {
           canonicalJson(withoutWakeLane(row.options_json))
         ) {
           edit.options_json = sent;
+          holdWrites = true;
         }
         if (placement?.owner && row.owner !== placement.owner) {
           edit.owner = placement.owner;
+          holdWrites = true;
         }
-        changed.add("hold");
+        if (holdWrites) changed.add("hold");
       }
     }
 
-    // The lane moves first: an edit that made the row captain-owned before a
-    // failed move would leave a row both hold verbs then refuse. A row already
-    // in the hold's lane moves only to take a new wake date.
-    if (
-      move &&
-      (move.lane !== row.lane ||
-        (move.wake_at !== undefined &&
-          Date.parse(String(move.wake_at)) !== Date.parse(row.wake_at ?? "")))
-    ) {
+    if (move && laneMoves) {
       await this.request("POST", this.taskPath(id, "lane"), move);
     }
     if (Object.keys(edit).length > 0) {

@@ -1697,6 +1697,59 @@ describe("fleet-tasks edits and holds", () => {
     expect(stub.rows.get("later-1")?.lane).toBe("captain");
   });
 
+  it("asks the store, not the read model, whether a hold is already in place", async () => {
+    stub.role = "superuser";
+    // A passed wake date reads as no date, so this deferred call shows the
+    // same hold as the request; the row still has to move.
+    stub.row({
+      id: "later-1",
+      lane: "scheduled",
+      owner: "arjun",
+      wake_at: localNoon("2026-12-09"),
+      options_json: { ask: "A or B?", note: "A or B?" },
+    });
+    const moved = JSON.parse(
+      await holdCommand(
+        ["later-1", "--reason", "A or B?", "--kind", "captain", "--json"],
+        ctxFor(),
+      ),
+    ) as { already?: boolean };
+    expect(moved.already).toBeUndefined();
+    expect(stub.rows.get("later-1")?.lane).toBe("captain");
+
+    // A lane move whose edit never landed: the retry sends the missing note.
+    stub.row({
+      id: "half-1",
+      lane: "captain",
+      owner: "arjun",
+      options_json: { ask: "A or B?" },
+    });
+    const retried = JSON.parse(
+      await holdCommand(
+        ["half-1", "--reason", "A or B?", "--kind", "captain", "--json"],
+        ctxFor(),
+      ),
+    ) as { already?: boolean };
+    expect(retried.already).toBeUndefined();
+    expect(stub.rows.get("half-1")?.options_json).toEqual({
+      ask: "A or B?",
+      note: "A or B?",
+    });
+
+    // Once lane and options are in place, the same hold is a no-op.
+    const before = stub.requests.length;
+    const again = JSON.parse(
+      await holdCommand(
+        ["half-1", "--reason", "A or B?", "--kind", "captain", "--json"],
+        ctxFor(),
+      ),
+    ) as { already?: boolean };
+    expect(again.already).toBe(true);
+    expect(
+      stub.requests.slice(before).filter((r) => r.method !== "GET"),
+    ).toEqual([]);
+  });
+
   it("leaves the early bring-back to the server's role check", async () => {
     stub.role = "operator";
     stub.row({
