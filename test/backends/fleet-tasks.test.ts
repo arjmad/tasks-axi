@@ -1027,11 +1027,7 @@ describe("fleet-tasks writes", () => {
   it("renews this session's own lease through the heartbeat route", async () => {
     stub.row({ id: "work-1", lane: "ready" });
     await startCommand(["work-1"], ctxFor());
-    const listsBefore = stub.requests.filter(
-      (r) => r.method === "GET" && r.url.startsWith("/api/tasks?"),
-    ).length;
-    // start's own confirmation read the backlog, so the filter matches lists.
-    expect(listsBefore).toBeGreaterThan(0);
+    const before = stub.requests.length;
     const out = await renewCommand(
       ["work-1"],
       ctxFor({ claim: "gen-1", leaseMinutes: 1440 }),
@@ -1041,21 +1037,22 @@ describe("fleet-tasks writes", () => {
     );
     // The generation is printed once, at start, and never again.
     expect(out).not.toContain("gen-1");
-    // A plain renew reads only its own row, never the whole backlog.
-    expect(
-      stub.requests.filter(
-        (r) => r.method === "GET" && r.url.startsWith("/api/tasks?"),
-      ).length,
-    ).toBe(listsBefore);
-    const beat = stub.writes().at(-1);
-    expect(beat?.url).toBe("/api/tasks/work-1/heartbeat");
-    expect(beat?.body).toEqual({ generation: "gen-1", lease_minutes: 1440 });
+    // The heartbeat's receipt is the result: renew makes no other request.
+    expect(stub.requests.slice(before).map((r) => [r.method, r.url, r.body])).toEqual([
+      ["POST", "/api/tasks/work-1/heartbeat", { generation: "gen-1", lease_minutes: 1440 }],
+    ]);
+    stub.failGets = true;
     const json = JSON.parse(
       await renewCommand(["work-1", "--json"], ctxFor({ claim: "gen-1" })),
     );
-    expect(json).toMatchObject({ ok: true, action: "renew" });
-    expect(json.task.meta.claim.generation).toBeUndefined();
-    expect(json.task.meta.claim.session_ref).toBeUndefined();
+    expect(json).toMatchObject({
+      ok: true,
+      action: "renew",
+      id: "work-1",
+      claim: { claimed_by: "tester", lease_expires_at: expect.any(String) },
+    });
+    expect(json.claim.generation).toBeUndefined();
+    expect(json.claim.session_ref).toBeUndefined();
     expect(stub.writes().at(-1)?.body).toEqual({ generation: "gen-1" });
   });
 

@@ -63,7 +63,7 @@ Needs TASKS_AXI_FLEET_TASKS_CLAIM, the generation start printed; the lease
 runs TASKS_AXI_FLEET_TASKS_LEASE_MINUTES from now (else the server's default).
 An expired, released or reaped claim, or another holder's, is refused.
 flags:
-  --json   print the resulting task as a JSON object
+  --json   print the renewed claim (without its generation) as a JSON object
 examples:
   TASKS_AXI_FLEET_TASKS_CLAIM=<generation> tasks-axi renew fm-x --backend fleet-tasks`;
 
@@ -194,26 +194,17 @@ export async function renewCommand(
       store.capabilities().backend,
     );
   }
-  const task = await store.renew(id);
-  const claim = task.meta?.claim as { lease_expires_at?: unknown } | undefined;
+  const claim = await store.renew(id);
+  const expires = claim.lease_expires_at;
   const until =
-    typeof claim?.lease_expires_at === "string" &&
-    /^[0-9T:.Z+-]{1,40}$/.test(claim.lease_expires_at)
-      ? ` until ${claim.lease_expires_at}`
+    typeof expires === "string" && /^[0-9T:.Z+-]{1,40}$/.test(expires)
+      ? ` until ${expires}`
       : "";
-  // Only --json needs the whole backlog (derived fields); a heartbeat caller
-  // renewing every claim must not pay a full read per renew.
   return renderMutation({
     json,
     confirm: `renew ${id} -> lease${until}`,
     already: false,
-    jsonPayload: json
-      ? {
-          ok: true,
-          action: "renew",
-          task: taskToJson(task, await listAfterWrite(store, task)),
-        }
-      : {},
+    jsonPayload: { ok: true, action: "renew", id, claim },
     suggestions: [],
   });
 }

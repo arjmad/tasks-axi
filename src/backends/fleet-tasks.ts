@@ -1179,7 +1179,7 @@ export class FleetTasksStore implements Store {
    * released or reaped claim and another holder's (CONFLICT or FORBIDDEN), so
    * a lapsed lease is never silently renewed into a second owner.
    */
-  async renew(id: string): Promise<Task> {
+  async renew(id: string): Promise<Record<string, unknown>> {
     if (!this.claimGeneration) {
       throw new AxiError(
         `renew ${id} needs the claim generation start printed`,
@@ -1194,11 +1194,13 @@ export class FleetTasksStore implements Store {
       this.taskPath(id, "heartbeat"),
       this.withLease({ generation: this.claimGeneration }),
     );
-    // The caller already holds the generation; print it only once, at start.
-    const claim: FtClaim = { ...body.claim };
+    // The heartbeat's own receipt is the result: a later read that failed
+    // would report a renewed lease as not renewed. The caller already holds
+    // the generation; it is printed only once, at start.
+    const claim: Record<string, unknown> = { ...body.claim };
     delete claim.generation;
     delete claim.session_ref;
-    return this.toTask(await this.requireShow(id), claim);
+    return claim;
   }
 
   /** The create body; a row created in flight asks for the lease length. */
