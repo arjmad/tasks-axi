@@ -55,6 +55,7 @@ function createStore(config: ResolvedConfig, env: NodeJS.ProcessEnv): Store {
       ...optionalEnv("harness", env.TASKS_AXI_FLEET_TASKS_HARNESS),
       ...optionalEnv("host", env.TASKS_AXI_FLEET_TASKS_HOST),
       ...optionalEnv("claim", env.TASKS_AXI_FLEET_TASKS_CLAIM),
+      ...leaseMinutesEnv(env.TASKS_AXI_FLEET_TASKS_LEASE_MINUTES),
     });
   }
   throw new AxiError(`Unsupported backend "${config.backend}"`, "UNSUPPORTED", [
@@ -68,6 +69,19 @@ function optionalEnv<K extends string>(
 ): Partial<Record<K, string>> {
   const trimmed = value?.trim();
   return trimmed ? ({ [key]: trimmed } as Record<K, string>) : {};
+}
+
+/**
+ * TASKS_AXI_FLEET_TASKS_LEASE_MINUTES as a lease length; unset or blank is
+ * none. A malformed value is kept (as NaN) for the store to refuse when it
+ * sends a lease, so it never blocks a read or a close.
+ */
+function leaseMinutesEnv(value: string | undefined): { leaseMinutes?: number } {
+  const trimmed = value?.trim();
+  if (!trimmed) return {};
+  return {
+    leaseMinutes: /^[0-9]+$/.test(trimmed) ? Number(trimmed) : Number.NaN,
+  };
 }
 
 /** Narrow an optional context to a present one (the resolver always sets it). */

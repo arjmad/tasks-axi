@@ -122,4 +122,10 @@ export interface Store {
     id: string,
     answer: CaptainAnswer,
   ): Promise<{ task: Task; already: boolean }>;
+  /**
+   * Extend this session's own claim lease on an in-flight task (a backend
+   * whose `claims` a server arbitrates; fleet-tasks), returning the renewed
+   * claim without its generation. Absent elsewhere.
+   */
+  renew?(id: string): Promise<Record<string, unknown>>;
 }

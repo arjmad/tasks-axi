@@ -272,6 +272,7 @@ Backends sit behind a narrow `Store` interface, so each one slots in without tou
 | Harness (`x-fleet-harness`)          | `TASKS_AXI_FLEET_TASKS_HARNESS`, else `tasks-axi`                                                                 |
 | Host (`x-fleet-host`)                | `TASKS_AXI_FLEET_TASKS_HOST`; the server's default when unset                                                     |
 | Claim generation for `done`/`reopen` | `TASKS_AXI_FLEET_TASKS_CLAIM`                                                                                     |
+| Lease minutes for `start`/`renew`    | `TASKS_AXI_FLEET_TASKS_LEASE_MINUTES` (5 to 1440); the server's default (60) when unset                           |
 | Request timeout                      | `TASKS_AXI_FLEET_TASKS_TIMEOUT_MS` (default 10000)                                                                |
 
 Each lane maps onto a state, and lanes that keep a row out of dispatch map onto a hold, so `ready` and `--state held` agree with the server:
@@ -302,6 +303,7 @@ A captain call (a captain-owned row) is answered only with his words, so `done`,
 An `owner` edit must agree with the lane (a `captain`-lane row stays `arjun`; a `ready`, `inbox` or `active` row stays `fleet`), and the server refuses one that takes `arjun` off a deferred call, since that answers him.
 `start` prints the claim's `generation` once, as `(claim <generation>)` and in `--json` `meta.claim`; pass it back in `TASKS_AXI_FLEET_TASKS_CLAIM` to close or release that claim.
 `start` on a row another worker holds a live lease on fails with `CONFLICT`; on this actor's own lease (`TASKS_AXI_FLEET_TASKS_ACTOR`) it is an idempotent `already`.
+A lease that lapses reads as queued and the row can be claimed again once the server allows it, so a long-running holder keeps it: a fresh claim (`start`, `add --start`) asks for `TASKS_AXI_FLEET_TASKS_LEASE_MINUTES` when set, a `start` on this actor's own live claim changes nothing, and `renew <id>` with that claim's generation in `TASKS_AXI_FLEET_TASKS_CLAIM` extends it to that length from now through `POST /api/tasks/:id/heartbeat`. The server refuses to renew an expired, released or reaped claim, or another holder's; the markdown backend refuses `renew`.
 The server decides the lane: an operator's new row lands in `inbox` and reads as held; a superuser's lands where it asks (`ready` by default), except that a new `noticed` or `idea` row always lands in `inbox`.
 The API has no route to delete or reopen a closed row, or to drop an edge, so `unblock`, `rm`, `mv`, `prune`, `render`, `reopen` of a done row and public follow-ups fail with `UNSUPPORTED` before anything is written.
 

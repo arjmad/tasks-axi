@@ -23,6 +23,7 @@ import {
   MV_HELP,
   READY_HELP,
   REOPEN_HELP,
+  RENEW_HELP,
   START_HELP,
   UNBLOCK_HELP,
   UNHOLD_HELP,
@@ -32,6 +33,7 @@ import {
   mvCommand,
   readyCommand,
   reopenCommand,
+  renewCommand,
   startCommand,
   unblockCommand,
   unholdCommand,
@@ -64,8 +66,8 @@ type MainOptions = {
 };
 
 export const TOP_HELP = `usage: tasks-axi [command] [args] [flags]
-commands[20]:
-  (none)=dashboard, add, list, show, start, done, reopen, update, rm, block, unblock, hold, unhold, answer, ready, public-followup, mv, prune, render, setup
+commands[21]:
+  (none)=dashboard, add, list, show, start, renew, done, reopen, update, rm, block, unblock, hold, unhold, answer, ready, public-followup, mv, prune, render, setup
 flags[4]:
   --backend <markdown|fleet-tasks> (after command), --file <path> (after command), --json (mutations, list, show: machine-readable result), --help, -v/-V/--version
 examples:
@@ -91,6 +93,7 @@ const COMMANDS: Record<string, CommandFn> = {
   show: withContext(showCommand),
   view: withContext(showCommand),
   start: withContext(startCommand),
+  renew: withContext(renewCommand),
   done: withContext(doneCommand),
   close: withContext(doneCommand),
   reopen: withContext(reopenCommand),
@@ -118,6 +121,7 @@ const COMMAND_HELP: Record<string, string> = {
   show: SHOW_HELP,
   view: SHOW_HELP,
   start: START_HELP,
+  renew: RENEW_HELP,
   done: DONE_HELP,
   close: DONE_HELP,
   reopen: REOPEN_HELP,
