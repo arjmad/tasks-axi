@@ -1015,10 +1015,12 @@ export class FleetTasksStore implements Store {
       move = this.holdMove(row, task, patch.hold);
       if (move && patch.captainWords) move.captain_words = patch.captainWords;
       if (move) {
+        // A hold's date is a day, so a wake time already on that day (noon,
+        // as Launchpad writes it) is kept.
         laneMoves =
           move.lane !== row.lane ||
           (move.wake_at !== undefined &&
-            Date.parse(String(move.wake_at)) !== Date.parse(row.wake_at ?? ""));
+            dateOf(String(move.wake_at)) !== dateOf(row.wake_at));
         // Only a write is a change, so a hold already in place, lane and
         // options both, reports none (the CLI's `already`).
         let holdWrites = laneMoves;

@@ -1750,6 +1750,57 @@ describe("fleet-tasks edits and holds", () => {
     ).toEqual([]);
   });
 
+  it("answers already, with no write, for a hold equal to the one shown", async () => {
+    stub.role = "superuser";
+    stub.row({
+      id: "later-1",
+      lane: "scheduled",
+      owner: "arjun",
+      wake_at: localNoon("2026-12-20"),
+      options_json: { ask: "A or B?" },
+    });
+    stub.row({
+      id: "parked-call",
+      lane: "parked",
+      owner: "arjun",
+      options_json: { ask: "Which vendor?" },
+    });
+    stub.row({
+      id: "soon-1",
+      lane: "scheduled",
+      wake_at: localNoon("2026-12-20"),
+      options_json: { note: "after the sale" },
+    });
+    for (const args of [
+      [
+        "later-1",
+        "--reason",
+        "A or B?",
+        "--kind",
+        "captain",
+        "--until",
+        "2026-12-20",
+      ],
+      ["parked-call", "--reason", "Which vendor?", "--kind", "captain"],
+      [
+        "soon-1",
+        "--reason",
+        "after the sale",
+        "--kind",
+        "future",
+        "--until",
+        "2026-12-20",
+      ],
+    ]) {
+      const out = JSON.parse(
+        await holdCommand([...args, "--json"], ctxFor()),
+      ) as { already?: boolean };
+      expect(out.already).toBe(true);
+    }
+    expect(stub.requests.filter((r) => r.method !== "GET")).toEqual([]);
+    expect(stub.rows.get("soon-1")?.wake_at).toBe(localNoon("2026-12-20"));
+  });
+
   it("leaves the early bring-back to the server's role check", async () => {
     stub.role = "operator";
     stub.row({

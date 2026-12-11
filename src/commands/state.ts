@@ -561,9 +561,23 @@ export async function holdCommand(
   let already: boolean;
   let task: Task;
   if (store.capabilities().serverHolds) {
-    const result = await store.update(id, { hold });
-    task = result.task;
-    already = result.changed.length === 0;
+    try {
+      const result = await store.update(id, { hold });
+      task = result.task;
+      already = result.changed.length === 0;
+    } catch (error) {
+      // A hold the backend refuses to change (a captain call) but that equals
+      // the one shown is a retry, so it stays idempotent.
+      if (
+        !(error instanceof AxiError) ||
+        error.code !== "UNSUPPORTED" ||
+        !sameHold(current.hold, hold)
+      ) {
+        throw error;
+      }
+      task = current;
+      already = true;
+    }
   } else {
     already = sameHold(current.hold, hold);
     task = already ? current : (await store.update(id, { hold })).task;
