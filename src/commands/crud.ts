@@ -60,6 +60,7 @@ flags:
   --mint [--prefix <p>]   mint a slug-xx id from the title instead of passing one
   --meta <key>=<value> (repeatable)   a backend-native field; a value opening with { or [ is JSON
   --json   print the resulting task as a JSON object
+fleet-tasks: TASKS_AXI_FLEET_TASKS_HOME=<main|secondmate-id> files the row in that home, unless --meta home= names another
 examples:
   tasks-axi add lavish-foo-q9 "fix summary toggle" --kind ship --repo lavish-axi --start
   tasks-axi add fm-x "adopt lease" --blocked-by treehouse-lease-t4
@@ -73,6 +74,7 @@ flags:
     .sort()
     .join(", ")})
   --json   print {count, total, tasks} with each matched task in full
+fleet-tasks: TASKS_AXI_FLEET_TASKS_HOME=<main|secondmate-id> lists only that home's rows
 examples:
   tasks-axi list --state queued
   tasks-axi list --repo no-mistakes --fields blocked_by,created

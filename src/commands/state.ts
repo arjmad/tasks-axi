@@ -123,7 +123,8 @@ export const READY_HELP = `usage: tasks-axi ready [--repo <name>] [--include-hel
 List unblocked, unheld queued work dispatchable right now.
 Public-followup obligations are never dispatchable and appear only in the separate
 ready_public_followups group; use tasks-axi public-followup ready for their full payloads.
-Held work is excluded by default; --include-held shows it in a separate held group.`;
+Held work is excluded by default; --include-held shows it in a separate held group.
+fleet-tasks: TASKS_AXI_FLEET_TASKS_HOME=<main|secondmate-id> reads only that home's rows.`;
 
 export const MV_HELP = `usage: tasks-axi mv <id> [<id>...] --to <path-or-dir>
 Move one or more tasks to another backlog file in a single atomic transaction.

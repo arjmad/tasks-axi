@@ -15,6 +15,8 @@ import {
   taskInputToRow,
 } from "../../src/backends/fleet-tasks.js";
 import {
+  ADD_HELP,
+  LIST_HELP,
   addCommand,
   listCommand,
   rmCommand,
@@ -28,6 +30,7 @@ import {
   holdCommand,
   renewCommand,
   mvCommand,
+  READY_HELP,
   readyCommand,
   reopenCommand,
   startCommand,
@@ -58,6 +61,13 @@ interface StubRow {
   created_at: string;
   updated_at: string;
   closed_at: string | null;
+  /** apps/tasks' firstmate home: null is the main home (`main`). */
+  home?: string | null;
+}
+
+/** How apps/tasks stores a home it is given: `main` (or none) is null. */
+function stubHome(value: unknown): string | null {
+  return typeof value === "string" && value && value !== "main" ? value : null;
 }
 
 /** Apps' isCaptainTask (policy.js). */
@@ -147,9 +157,7 @@ class StubFleetTasks {
     return (
       this.role === "superuser" &&
       row.kind === "idea" &&
-      !(
-        typeof input.captain_words === "string" && input.captain_words.trim()
-      )
+      !(typeof input.captain_words === "string" && input.captain_words.trim())
     );
   }
 
@@ -208,11 +216,15 @@ class StubFleetTasks {
     if (req.method === "GET" && parts.length === 2) {
       const lane = url.searchParams.get("lane");
       const repo = url.searchParams.get("repo");
+      const home = url.searchParams.get("home");
+      if (home !== null && !home.trim())
+        return fail(400, "invalid_home", "home filter must not be blank");
       const tasks = [...this.rows.values()]
         .filter((t) =>
           lane ? t.lane === lane : !["done", "dropped"].includes(t.lane),
         )
         .filter((t) => !repo || t.repo === repo)
+        .filter((t) => home === null || (t.home ?? null) === stubHome(home))
         .slice(0, Number(url.searchParams.get("limit") ?? 2000))
         .map((t) => ({
           ...t,
@@ -248,6 +260,7 @@ class StubFleetTasks {
         domain: typeof input.domain === "string" ? input.domain : "fleet",
         wake_at: typeof input.wake_at === "string" ? input.wake_at : null,
         options_json: (input.options_json as Record<string, unknown>) ?? null,
+        home: stubHome(input.home),
       });
       let claim: StubClaim | null = null;
       if (lane === "active") {
@@ -311,6 +324,7 @@ class StubFleetTasks {
         if (key in edit)
           (row as unknown as Record<string, unknown>)[key] = edit[key];
       }
+      if ("home" in edit) row.home = stubHome(edit.home);
       return send(200, { task: row });
     }
 
@@ -1030,7 +1044,10 @@ describe("fleet-tasks writes", () => {
     await startCommand(["plain-1"], ctxFor());
     stub.row({ id: "long-1", lane: "ready" });
     await startCommand(["long-1"], ctxFor({ leaseMinutes: 1440 }));
-    await addCommand(["new-1", "New", "--start"], ctxFor({ leaseMinutes: 1440 }));
+    await addCommand(
+      ["new-1", "New", "--start"],
+      ctxFor({ leaseMinutes: 1440 }),
+    );
     await addCommand(["new-2", "Queued"], ctxFor({ leaseMinutes: 1440 }));
     const bodies = stub.writes().map((w) => [w.url, w.body?.lease_minutes]);
     expect(bodies).toEqual([
@@ -1055,8 +1072,14 @@ describe("fleet-tasks writes", () => {
     // The generation is printed once, at start, and never again.
     expect(out).not.toContain("gen-1");
     // The heartbeat's receipt is the result: renew makes no other request.
-    expect(stub.requests.slice(before).map((r) => [r.method, r.url, r.body])).toEqual([
-      ["POST", "/api/tasks/work-1/heartbeat", { generation: "gen-1", lease_minutes: 1440 }],
+    expect(
+      stub.requests.slice(before).map((r) => [r.method, r.url, r.body]),
+    ).toEqual([
+      [
+        "POST",
+        "/api/tasks/work-1/heartbeat",
+        { generation: "gen-1", lease_minutes: 1440 },
+      ],
     ]);
     stub.failGets = true;
     const json = JSON.parse(
@@ -2124,6 +2147,114 @@ describe("fleet-tasks idea answers relayed with his words", () => {
     }
     expect(posts("done")).toEqual([]);
     expect(posts("lane")).toEqual([]);
+  });
+});
+
+describe("fleet-tasks homes", () => {
+  /** A context resolved as firstmate resolves one, from the environment. */
+  const homeCtx = (home: string | undefined): TasksContext => {
+    const ctx = resolveTasksContext({
+      backend: "fleet-tasks",
+      cwd: "/nonexistent",
+      home: "/nonexistent",
+      env: {
+        TASKS_AXI_FLEET_TASKS_URL: stub.url,
+        ...(home !== undefined ? { TASKS_AXI_FLEET_TASKS_HOME: home } : {}),
+      },
+    });
+    return ctx;
+  };
+  const seed = () => {
+    stub.row({ id: "main-1", lane: "ready" });
+    stub.row({ id: "mate-1", lane: "ready", home: "secondmate" });
+    stub.row({ id: "mate-done", lane: "done", home: "secondmate" });
+    stub.row({ id: "main-done", lane: "done" });
+  };
+  const ids = async (ctx: TasksContext) =>
+    (await ctx.store.list({})).items.map((t) => t.id).sort();
+  const listUrls = () =>
+    stub.requests
+      .filter((r) => r.method === "GET" && r.url.startsWith("/api/tasks?"))
+      .map((r) => new URL(r.url, "http://stub").searchParams.get("home"));
+
+  it("lists and readies only the home it is given, on every list request", async () => {
+    seed();
+    expect(await ids(homeCtx("secondmate"))).toEqual(["mate-1", "mate-done"]);
+    expect(await ids(homeCtx("main"))).toEqual(["main-1", "main-done"]);
+    const ready = await readyCommand([], homeCtx("secondmate"));
+    expect(ready).toContain("mate-1");
+    expect(ready).not.toContain("main-1");
+    expect(new Set(listUrls())).toEqual(new Set(["secondmate", "main"]));
+    // unset reads every home and names none, as before
+    stub.requests.length = 0;
+    expect(await ids(homeCtx(undefined))).toEqual([
+      "main-1",
+      "main-done",
+      "mate-1",
+      "mate-done",
+    ]);
+    expect(listUrls().every((h) => h === null)).toBe(true);
+  });
+
+  it("files a new row in its home unless --meta home= names another, and shows any home's row with its home", async () => {
+    seed();
+    await addCommand(["mate-2", "a mate row"], homeCtx("secondmate"));
+    expect(stub.writes().at(-1)?.body).toMatchObject({ home: "secondmate" });
+    expect(stub.rows.get("mate-2")?.home).toBe("secondmate");
+    await addCommand(["main-2", "a main row"], homeCtx("main"));
+    expect(stub.writes().at(-1)?.body).toMatchObject({ home: "main" });
+    expect(stub.rows.get("main-2")?.home).toBeNull();
+    await addCommand(
+      ["over-1", "filed for main", "--meta", "home=main"],
+      homeCtx("secondmate"),
+    );
+    expect(stub.rows.get("over-1")?.home).toBeNull();
+    await addCommand(["any-1", "no home"], homeCtx(undefined));
+    expect(stub.writes().at(-1)?.body).not.toHaveProperty("home");
+    // show is by id, whatever the caller's home, and carries the row's home
+    const shown = JSON.parse(
+      await showCommand(["mate-1", "--json"], homeCtx("main")),
+    );
+    expect(shown.task.meta.home).toBe("secondmate");
+  });
+
+  it("hands a row to another home with one edit, and back", async () => {
+    seed();
+    stub.role = "superuser";
+    await updateCommand(
+      ["main-1", "--meta", "home=secondmate"],
+      homeCtx("main"),
+    );
+    const edits = stub.requests.filter(
+      (r) => r.method === "POST" && r.url.endsWith("/edit"),
+    );
+    expect(edits.at(-1)?.body).toEqual({ home: "secondmate" });
+    expect(await ids(homeCtx("main"))).toEqual(["main-done"]);
+    expect(await ids(homeCtx("secondmate"))).toContain("main-1");
+    await updateCommand(["main-1", "--meta", "home=main"], homeCtx("main"));
+    expect(await ids(homeCtx("main"))).toEqual(["main-1", "main-done"]);
+  });
+
+  it("refuses a blank or malformed home before any request, never reading every home", async () => {
+    seed();
+    for (const bad of ["", "  ", "-x", "a b", "x".repeat(65)]) {
+      stub.requests.length = 0;
+      await expect(homeCtx(bad).store.list({})).rejects.toMatchObject({
+        code: "VALIDATION_ERROR",
+      });
+      await expect(
+        addCommand(["bad-1", "t"], homeCtx(bad)),
+      ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+      // no list of any home and no write; add's own read by id may run
+      expect(listUrls()).toEqual([]);
+      expect(stub.writes()).toEqual([]);
+    }
+  });
+
+  it("names the home in the help of list, ready and add", () => {
+    for (const help of [LIST_HELP, READY_HELP, ADD_HELP]) {
+      expect(help).toContain("TASKS_AXI_FLEET_TASKS_HOME");
+    }
   });
 });
 

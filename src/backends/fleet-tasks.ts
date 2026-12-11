@@ -92,6 +92,13 @@ export interface FleetTasksStoreOptions {
    * server's default.
    */
   leaseMinutes?: number;
+  /**
+   * The firstmate home this caller works for: sent as `home` on every list
+   * (so `list` and `ready` read only that home's rows) and on create (the new
+   * row's home). `main` is the main home; a secondmate home is its id. Omit to
+   * read every home, as before.
+   */
+  home?: string;
   timeoutMs?: number;
   /** Local YYYY-MM-DD for date-gated holds (tests pin it). */
   today?: () => string;
@@ -171,6 +178,7 @@ const META_COLUMNS = [
   "asked_ref",
   "options_json",
   "proof_json",
+  "home",
 ] as const;
 
 /** Create-time inputs a caller may pass through `meta`. */
@@ -187,6 +195,7 @@ const META_INPUTS = [
   "asked_person",
   "asked_ref",
   "options_json",
+  "home",
 ] as const;
 
 /** Columns the row edit (POST /api/tasks/:id/edit) takes through `update --meta`. */
@@ -196,7 +205,11 @@ const META_EDITS = [
   "batch_tag",
   "asked_person",
   "options_json",
+  "home",
 ] as const;
+
+/** A firstmate home as Fleet Tasks takes one: `main` or a secondmate's id. */
+const HOME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 const DEP_TO_REL: Record<DepType, string> = {
   "blocked-by": "blocks",
@@ -576,6 +589,7 @@ export class FleetTasksStore implements Store {
   private readonly host?: string;
   private readonly claimGeneration?: string;
   private readonly leaseMinutes?: number;
+  private readonly home?: string;
   private readonly timeoutMs: number;
   private readonly today: () => string;
   private readonly now: () => number;
@@ -608,6 +622,7 @@ export class FleetTasksStore implements Store {
     if (options.leaseMinutes !== undefined) {
       this.leaseMinutes = options.leaseMinutes;
     }
+    if (options.home !== undefined) this.home = options.home;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_FLEET_TASKS_TIMEOUT_MS;
     this.today = options.today ?? currentLocalDate;
     this.now = options.now ?? Date.now;
@@ -798,6 +813,8 @@ export class FleetTasksStore implements Store {
     query: TaskQuery,
   ): Promise<FtRow[]> {
     const params = new URLSearchParams({ limit: String(this.listCap) });
+    const home = this.homeParam();
+    if (home) params.set("home", home);
     if (lane) params.set("lane", lane);
     if (query.repo) params.set("repo", query.repo);
     if (query.kind) params.set("kind", query.kind);
@@ -1222,10 +1239,35 @@ export class FleetTasksStore implements Store {
     return claim;
   }
 
-  /** The create body; a row created in flight asks for the lease length. */
+  /**
+   * The create body; a row created in flight asks for the lease length, and a
+   * caller scoped to a home files the row there unless `--meta home=` names
+   * another.
+   */
   private createBody(input: TaskInput): Record<string, unknown> {
     const row = taskInputToRow(input);
+    const home = this.homeParam();
+    if (home && row.home === undefined) row.home = home;
     return row.start_active === true ? this.withLease(row) : row;
+  }
+
+  /**
+   * The home every list and create names, checked only where it is sent. A
+   * malformed one refuses the call rather than reading every home, which
+   * would hand this caller another home's rows.
+   */
+  private homeParam(): string | undefined {
+    if (this.home === undefined) return undefined;
+    if (!HOME_RE.test(this.home)) {
+      throw new AxiError(
+        `Invalid Fleet Tasks home: ${this.home}`,
+        "VALIDATION_ERROR",
+        [
+          "Set TASKS_AXI_FLEET_TASKS_HOME to main or a secondmate id (letters, digits, '.', '_', '-'), or unset it to read every home",
+        ],
+      );
+    }
+    return this.home;
   }
 
   /**

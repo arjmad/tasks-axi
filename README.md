@@ -273,6 +273,7 @@ Backends sit behind a narrow `Store` interface, so each one slots in without tou
 | Host (`x-fleet-host`)                | `TASKS_AXI_FLEET_TASKS_HOST`; the server's default when unset                                                     |
 | Claim generation for `done`/`reopen` | `TASKS_AXI_FLEET_TASKS_CLAIM`                                                                                     |
 | Lease minutes for `start`/`renew`    | `TASKS_AXI_FLEET_TASKS_LEASE_MINUTES` (5 to 1440); the server's default (60) when unset                           |
+| Home for `list`/`ready`/`add`        | `TASKS_AXI_FLEET_TASKS_HOME` (`main` or a secondmate id); every home is read when unset                           |
 | Request timeout                      | `TASKS_AXI_FLEET_TASKS_TIMEOUT_MS` (default 10000)                                                                |
 
 Each lane maps onto a state, and lanes that keep a row out of dispatch map onto a hold, so `ready` and `--state held` agree with the server:
@@ -290,12 +291,12 @@ Each lane maps onto a state, and lanes that keep a row out of dispatch map onto 
 A project `.tasks.toml` may select the backend but not the URL, because the URL decides where the token goes.
 The hold reason is `options_json.note`, else `options_json.ask`, else the lane; on a captain-owned row the question (`ask`) comes first.
 Every Fleet Tasks column the model has no field for (lane, domain, owner, due date, options, proof, claim) is in `meta`, which `--json` output carries.
-`add --meta <key>=<value>` (repeatable) sets one of those columns at create time: `domain`, `owner`, `effort_class`, `dedupe_key`, `brain_slug`, `wake_at`, `due_at`, `expires_at`, `batch_tag`, `asked_person`, `asked_ref` or `options_json`; a value that opens with `{` or `[` is parsed as JSON.
+`add --meta <key>=<value>` (repeatable) sets one of those columns at create time: `domain`, `owner`, `effort_class`, `dedupe_key`, `brain_slug`, `wake_at`, `due_at`, `expires_at`, `batch_tag`, `asked_person`, `asked_ref`, `options_json` or `home`; a value that opens with `{` or `[` is parsed as JSON.
 So `add <id> "<title>" --kind captain --meta 'options_json={"ask":"…","options":["A","B"],"recommended":"A"}'` files a captain call with its choices, which the server puts in the `captain` lane.
 The markdown backend stores no such columns, so it refuses `--meta`.
 
 Writes use only the API's own routes: `add` creates the row (and its `--blocked-by` edges), `start` claims it, `done` closes it (`--pr` / `--report` become its proof, `--note` its reason), `reopen` releases a claim, `block` adds an edge, `update` edits the row (`POST /api/tasks/:id/edit`), and `hold` / `unhold` move its lane (`POST /api/tasks/:id/lane`).
-`update` sends the title, body, repo and priority, `--pr`/`--report` appended to the title, and `--meta <key>=<value>` for `owner`, `due_at`, `batch_tag`, `asked_person` or `options_json` (an empty value clears one); it cannot change the kind or archive a body.
+`update` sends the title, body, repo and priority, `--pr`/`--report` appended to the title, and `--meta <key>=<value>` for `owner`, `due_at`, `batch_tag`, `asked_person`, `options_json` or `home` (an empty value clears one); it cannot change the kind or archive a body.
 `hold` first moves the row, `--kind captain` to `captain` (owner `arjun`), a dated hold to `scheduled` with `wake_at`, any other to `parked`, then records its reason in `options_json.note` (a captain hold's also in `ask`, its question) and, when the lane does not imply it, its kind as `options_json.hold_kind`. An edit never sends `options_json.wake_lane`, which Apps owns. `unhold` moves a held row, inbox rows included, to `ready` and drops that note.
 The server's role decides who may edit or move a lane; an operator token gets `FORBIDDEN`.
 A captain call (a captain-owned row) is answered only with his words, so `done`, `unhold` and any `hold` other than an undated `--kind captain` hold refuse one and name `answer`. That undated captain hold gives a live call a new reason, or brings a deferred call back from `scheduled` to `captain` before its date, which the store allows a superuser without his words; `hold` also refuses a closed row and a row in flight.
@@ -304,6 +305,7 @@ An `owner` edit must agree with the lane (a `captain`-lane row stays `arjun`; a 
 `start` prints the claim's `generation` once, as `(claim <generation>)` and in `--json` `meta.claim`; pass it back in `TASKS_AXI_FLEET_TASKS_CLAIM` to close or release that claim.
 `start` on a row another worker holds a live lease on fails with `CONFLICT`; on this actor's own lease (`TASKS_AXI_FLEET_TASKS_ACTOR`) it is an idempotent `already`.
 A lease that lapses reads as queued and the row can be claimed again once the server allows it, so a long-running holder keeps it: a fresh claim (`start`, `add --start`) asks for `TASKS_AXI_FLEET_TASKS_LEASE_MINUTES` when set, a `start` on this actor's own live claim changes nothing, and `renew <id>` with that claim's generation in `TASKS_AXI_FLEET_TASKS_CLAIM` extends it to that length from now through `POST /api/tasks/:id/heartbeat`. The server refuses to renew an expired, released or reaped claim, or another holder's; the markdown backend refuses `renew`.
+A row's `home` names the firstmate home that works it: none (or `main`) is the main home, else a secondmate's id. With `TASKS_AXI_FLEET_TASKS_HOME` set, every list (so `list` and `ready`) asks for that home's rows only, and `add` files the new row there unless `--meta home=` names another; `show` reads any home's row by id, and `update <id> --meta home=<id>` hands a row to another home. A set but blank or malformed home refuses the call rather than reading every home.
 The server decides the lane: an operator's new row lands in `inbox` and reads as held; a superuser's lands where it asks (`ready` by default), except that a new `noticed` or `idea` row always lands in `inbox`.
 The API has no route to delete or reopen a closed row, or to drop an edge, so `unblock`, `rm`, `mv`, `prune`, `render`, `reopen` of a done row and public follow-ups fail with `UNSUPPORTED` before anything is written.
 
