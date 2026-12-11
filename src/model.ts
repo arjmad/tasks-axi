@@ -55,6 +55,13 @@ export interface Dep {
    * (which key off the blocker id alone).
    */
   reason?: string;
+  /**
+   * Set by a backend that knows this blocker is open but may not list it:
+   * Fleet Tasks scoped to one firstmate home names every open blocker,
+   * whatever home holds it. A blocker the listed tasks lack still blocks
+   * when this is set; without it, a missing blocker reads as resolved.
+   */
+  open?: true;
 }
 
 export interface Task {

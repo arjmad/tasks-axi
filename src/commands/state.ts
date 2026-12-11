@@ -472,8 +472,10 @@ export async function blockCommand(
   const dep: Dep = { type: "blocked-by", id: by };
   const added = await store.addDep(id, dep);
 
+  // A store scoped to one home may not list the task (another home's row),
+  // so its receipt reads it again by id rather than reuse the pre-write copy.
   const all = (await store.list({})).items;
-  const task = all.find((t) => t.id === id) ?? current;
+  const task = all.find((t) => t.id === id) ?? (await store.get(id)) ?? current;
   return renderMutation({
     json,
     confirm: added
@@ -516,7 +518,7 @@ export async function unblockCommand(
   const removed = await store.removeDep(id, { type: "blocked-by", id: by });
 
   const all = (await store.list({})).items;
-  const task = all.find((t) => t.id === id) ?? current;
+  const task = all.find((t) => t.id === id) ?? (await store.get(id)) ?? current;
   return renderMutation({
     json,
     confirm: removed

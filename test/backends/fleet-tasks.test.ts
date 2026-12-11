@@ -26,6 +26,7 @@ import {
 import { answerCommand } from "../../src/commands/answer.js";
 import { publicFollowupCommand } from "../../src/commands/public-followup.js";
 import {
+  blockCommand,
   doneCommand,
   holdCommand,
   renewCommand,
@@ -746,8 +747,9 @@ describe("fleet-tasks read mapping", () => {
       ["triage-1", "queued"],
       ["shipped-1", "done"],
     ]);
+    // blocked_by names open blockers only, so each listed edge is marked open.
     expect(all.find((t) => t.id === "work-1")?.deps).toEqual([
-      { type: "blocked-by", id: "blocker-1" },
+      { type: "blocked-by", id: "blocker-1", open: true },
     ]);
     expect(
       (await store.list({ state: "done" })).items.map((t) => t.id),
@@ -2235,20 +2237,76 @@ describe("fleet-tasks homes", () => {
     expect(await ids(homeCtx("main"))).toEqual(["main-1", "main-done"]);
   });
 
-  it("refuses a blank or malformed home before any request, never reading every home", async () => {
+  it("refuses a blank or malformed home when the store is built, before any request", () => {
     seed();
     for (const bad of ["", "  ", "-x", "a b", "x".repeat(65)]) {
       stub.requests.length = 0;
-      await expect(homeCtx(bad).store.list({})).rejects.toMatchObject({
-        code: "VALIDATION_ERROR",
-      });
-      await expect(
-        addCommand(["bad-1", "t"], homeCtx(bad)),
-      ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
-      // no list of any home and no write; add's own read by id may run
-      expect(listUrls()).toEqual([]);
-      expect(stub.writes()).toEqual([]);
+      // A list would read every home, and a by-id write would land before
+      // anything checked the home, so no command gets a store at all.
+      expect(() => homeCtx(bad)).toThrow(
+        expect.objectContaining({ code: "VALIDATION_ERROR" }),
+      );
+      expect(stub.requests).toEqual([]);
     }
+  });
+
+  it("hands a row to main twice with one edit: main is the stored null", async () => {
+    seed();
+    stub.role = "superuser";
+    await updateCommand(["mate-1", "--meta", "home=main"], homeCtx("main"));
+    expect(stub.rows.get("mate-1")?.home).toBeNull();
+    const edits = () =>
+      stub.requests.filter(
+        (r) => r.method === "POST" && r.url.endsWith("/edit"),
+      );
+    expect(edits().at(-1)?.body).toEqual({ home: null });
+    const before = edits().length;
+    const again = JSON.parse(
+      await updateCommand(
+        ["mate-1", "--meta", "home=main", "--json"],
+        homeCtx("main"),
+      ),
+    );
+    expect(edits().length).toBe(before);
+    expect(again.already).toBe(true);
+  });
+
+  it("keeps work blocked by an open blocker another home holds", async () => {
+    stub.row({ id: "work", lane: "ready" });
+    stub.row({ id: "blocker", lane: "ready", home: "secondmate" });
+    stub.row({ id: "free", lane: "ready" });
+    stub.deps.push({
+      task_id: "work",
+      depends_on_id: "blocker",
+      rel_type: "blocks",
+    });
+    const ready = await readyCommand([], homeCtx("main"));
+    expect(ready).toContain("free");
+    expect(ready).not.toContain("work");
+    const blocked = await listCommand(["--blocked"], homeCtx("main"));
+    expect(blocked).toContain("work");
+    const shown = JSON.parse(
+      await showCommand(["work", "--json"], homeCtx("main")),
+    );
+    expect(shown.task.blocked).toBe(true);
+    expect(shown.task.blocked_by).toEqual(["blocker"]);
+    // Once the blocker closes, the work is ready again.
+    stub.rows.get("blocker")!.lane = "done";
+    expect(await readyCommand([], homeCtx("main"))).toContain("work");
+  });
+
+  it("reads another home's row again by id for a block receipt", async () => {
+    seed();
+    const out = JSON.parse(
+      await blockCommand(
+        ["mate-1", "--by", "main-1", "--json"],
+        homeCtx("main"),
+      ),
+    );
+    expect(out.ok).toBe(true);
+    expect(out.task.id).toBe("mate-1");
+    expect(out.task.blocked).toBe(true);
+    expect(out.task.blocked_by).toEqual(["main-1"]);
   });
 
   it("names the home in the help of list, ready and add", () => {

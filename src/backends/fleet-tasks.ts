@@ -211,6 +211,29 @@ const META_EDITS = [
 /** A firstmate home as Fleet Tasks takes one: `main` or a secondmate's id. */
 const HOME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
+/**
+ * The configured home, refused when the store is built, before any request:
+ * a malformed one would otherwise read every home on a list, and a by-id
+ * write could land before anything checked it.
+ */
+function validHome(home: string): string {
+  if (!HOME_RE.test(home)) {
+    throw new AxiError(
+      `Invalid Fleet Tasks home: ${home}`,
+      "VALIDATION_ERROR",
+      [
+        "Set TASKS_AXI_FLEET_TASKS_HOME to main or a secondmate id (letters, digits, '.', '_', '-'), or unset it to read every home",
+      ],
+    );
+  }
+  return home;
+}
+
+/** A `home` edit as the store keeps it: the main home is null. */
+function storedHome(value: unknown): unknown {
+  return value === "main" ? null : value;
+}
+
 const DEP_TO_REL: Record<DepType, string> = {
   "blocked-by": "blocks",
   parent: "parent",
@@ -396,8 +419,11 @@ export function rowToTask(
       if (type) task.deps.push({ type, id: dep.depends_on_id });
     }
   } else {
+    // A listed row's blocked_by names only open blockers, from every home,
+    // so a blocker another home holds (absent from a home-scoped list) still
+    // blocks.
     for (const id of row.blocked_by ?? []) {
-      task.deps.push({ type: "blocked-by", id });
+      task.deps.push({ type: "blocked-by", id, open: true });
     }
   }
 
@@ -622,7 +648,7 @@ export class FleetTasksStore implements Store {
     if (options.leaseMinutes !== undefined) {
       this.leaseMinutes = options.leaseMinutes;
     }
-    if (options.home !== undefined) this.home = options.home;
+    if (options.home !== undefined) this.home = validHome(options.home);
     this.timeoutMs = options.timeoutMs ?? DEFAULT_FLEET_TASKS_TIMEOUT_MS;
     this.today = options.today ?? currentLocalDate;
     this.now = options.now ?? Date.now;
@@ -850,7 +876,23 @@ export class FleetTasksStore implements Store {
 
   async get(id: string): Promise<Task | null> {
     const shown = await this.show(id);
-    return shown ? this.toTask(shown) : null;
+    if (!shown) return null;
+    const task = this.toTask(shown);
+    if (this.home !== undefined) await this.markOpenBlockers(task);
+    return task;
+  }
+
+  /**
+   * A home-scoped list omits other homes' rows, and a shown row's deps carry
+   * no blocker state, so each blocker is read by id: an open one is marked
+   * `open` and still blocks this row wherever it lives.
+   */
+  private async markOpenBlockers(task: Task): Promise<void> {
+    for (const dep of task.deps) {
+      if (dep.type !== "blocked-by") continue;
+      const blocker = await this.show(dep.id);
+      if (blocker && !CLOSED_LANES.has(blocker.task.lane)) dep.open = true;
+    }
   }
 
   async list(query: TaskQuery): Promise<{ items: Task[]; total: number }> {
@@ -1009,7 +1051,14 @@ export class FleetTasksStore implements Store {
           [`Editable: ${META_EDITS.join(", ")}`],
         );
       }
-      const sent = key === "options_json" ? withoutWakeLane(value) : value;
+      // The store keeps the main home as null, so `home=main` sends null and
+      // a rerun finds nothing to change.
+      const sent =
+        key === "options_json"
+          ? withoutWakeLane(value)
+          : key === "home"
+            ? storedHome(value)
+            : value;
       const stored =
         key === "options_json"
           ? withoutWakeLane(row.options_json)
@@ -1251,22 +1300,8 @@ export class FleetTasksStore implements Store {
     return row.start_active === true ? this.withLease(row) : row;
   }
 
-  /**
-   * The home every list and create names, checked only where it is sent. A
-   * malformed one refuses the call rather than reading every home, which
-   * would hand this caller another home's rows.
-   */
+  /** The home every list and create names (checked when the store is built). */
   private homeParam(): string | undefined {
-    if (this.home === undefined) return undefined;
-    if (!HOME_RE.test(this.home)) {
-      throw new AxiError(
-        `Invalid Fleet Tasks home: ${this.home}`,
-        "VALIDATION_ERROR",
-        [
-          "Set TASKS_AXI_FLEET_TASKS_HOME to main or a secondmate id (letters, digits, '.', '_', '-'), or unset it to read every home",
-        ],
-      );
-    }
     return this.home;
   }
 

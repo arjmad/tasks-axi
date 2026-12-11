@@ -30,7 +30,8 @@ export function currentLocalDate(): string {
  * at a task that exists and is not done. Command mutations reject new dangling
  * blockers, but a legacy hand-edited dangling edge is treated as resolved -
  * firstmate drops the edge when the blocker lands, so a missing blocker almost
- * always means it is done.
+ * always means it is done. An edge the backend marks `open` (a blocker it
+ * knows is open but does not list) blocks either way.
  */
 export function blockedIds(tasks: Task[]): Set<string> {
   const byId = new Map(tasks.map((t) => [t.id, t]));
@@ -40,7 +41,7 @@ export function blockedIds(tasks: Task[]): Set<string> {
     for (const dep of task.deps) {
       if (dep.type !== "blocked-by") continue;
       const blocker = byId.get(dep.id);
-      if (blocker && blocker.state !== "done") {
+      if (blocker ? blocker.state !== "done" : dep.open === true) {
         blocked.add(task.id);
         break;
       }
@@ -110,9 +111,9 @@ export function activeBlockers(task: Task, tasks: Task[]): string[] {
   const byId = new Map(tasks.map((t) => [t.id, t]));
   return task.deps
     .filter((d) => d.type === "blocked-by")
-    .map((d) => d.id)
-    .filter((id) => {
-      const blocker = byId.get(id);
-      return blocker ? blocker.state !== "done" : false;
-    });
+    .filter((d) => {
+      const blocker = byId.get(d.id);
+      return blocker ? blocker.state !== "done" : d.open === true;
+    })
+    .map((d) => d.id);
 }
