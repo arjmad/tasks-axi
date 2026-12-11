@@ -1,6 +1,7 @@
 import type { PublicFollowupMutation } from "./public-followup.js";
 import type {
   Dep,
+  Hold,
   State,
   Task,
   TaskInput,
@@ -128,4 +129,10 @@ export interface Store {
    * claim without its generation. Absent elsewhere.
    */
   renew?(id: string): Promise<Record<string, unknown>>;
+  /**
+   * False when a hold equal to the shown one is still not in place, because
+   * the shown hold cannot tell (fleet-tasks: a deferred captain call whose
+   * wake date has passed reads like a live one). Absent: the shown hold tells.
+   */
+  holdInPlace?(task: Task, hold: Hold): boolean;
 }
