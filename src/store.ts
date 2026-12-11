@@ -45,8 +45,9 @@ export interface Capabilities {
   updateMeta: readonly string[];
   /**
    * Can it record a captain call's answer with the captain's own quoted
-   * words (`answer`)? A backend without it closes or releases a captain hold
-   * through `done` and `unhold` instead.
+   * words (`answer`), and relay his words with a `done` or `unhold`
+   * (`--words-file`)? A backend without it closes or releases a captain hold
+   * through `done` and `unhold` instead, and refuses `--words-file`.
    */
   answers: boolean;
 }

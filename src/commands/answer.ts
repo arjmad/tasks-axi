@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import {
   requirePositionals,
   requireId,
@@ -6,6 +5,7 @@ import {
   takeFlag,
 } from "../args.js";
 import { listAfterWrite, renderMutation, taskToJson } from "../confirm.js";
+import { readCaptainWords, readFlagFile } from "../captain-words.js";
 import { requireCtx, type TasksContext } from "../context.js";
 import { AxiError, notFound, unsupported } from "../errors.js";
 import type { CaptainAnswerAction } from "../store.js";
@@ -24,17 +24,6 @@ flags:
 examples:
   tasks-axi answer ft-1a2b3c4d --words-file words.txt --decision "Ship it"
   tasks-axi answer ft-1a2b3c4d --words-file words.txt --decision-file decision.md --release`;
-
-function readFlagFile(flag: string, path: string): string {
-  try {
-    return readFileSync(path, "utf8");
-  } catch {
-    throw new AxiError(
-      `Could not read ${flag} path: ${path}`,
-      "VALIDATION_ERROR",
-    );
-  }
-}
 
 export async function answerCommand(
   rawArgs: string[],
@@ -67,12 +56,7 @@ export async function answerCommand(
       "Pass his own quoted words in a file; a summary is not his words",
     ]);
   }
-  const words = readFlagFile("--words-file", wordsFile).trim();
-  if (words === "") {
-    throw new AxiError("--words-file holds no words", "VALIDATION_ERROR", [
-      "Pass his own quoted words in a file; a summary is not his words",
-    ]);
-  }
+  const words = readCaptainWords(wordsFile);
   if ((decisionText === undefined) === (decisionFile === undefined)) {
     throw new AxiError(
       "answer requires one of --decision or --decision-file",

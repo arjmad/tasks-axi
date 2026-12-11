@@ -19,6 +19,7 @@ import {
   stateLabel,
   taskToJson,
 } from "../confirm.js";
+import { relayedCaptainWords } from "../captain-words.js";
 import { requireCtx, type TasksContext } from "../context.js";
 import {
   blockedIds,
@@ -37,6 +38,7 @@ import type {
   TaskInput,
   TaskLink,
   TaskPatch,
+  TransitionOpts,
 } from "../model.js";
 import { HOLD_KINDS } from "../model.js";
 import {
@@ -60,6 +62,9 @@ aliases: close
 Re-running on an already Done task backfills links/notes without changing the close date.
 flags:
   --pr <url>, --report <path>, --note "<text>"
+  --words-file <path>  the captain's quoted words, verbatim, when the close
+                       relays his answer (an idea he skipped); needs a backend
+                       that records his words (fleet-tasks)
   --keep <n> (default from config), --no-prune
   --json   print the resulting task as a JSON object
 examples:
@@ -99,6 +104,9 @@ examples:
 export const UNHOLD_HELP = `usage: tasks-axi unhold <id>
 Clear a structured dispatch hold (idempotent).
 flags:
+  --words-file <path>  the captain's quoted words, verbatim, when lifting the
+                       hold relays his answer (an idea he chose to build);
+                       needs a backend that records his words (fleet-tasks)
   --json   print the resulting task as a JSON object`;
 
 export const READY_HELP = `usage: tasks-axi ready [--repo <name>] [--include-held]
@@ -175,22 +183,27 @@ export async function doneCommand(
     takeFlag(args, "--report"),
   );
   const note = requireNonEmptyFlagValue("--note", takeFlag(args, "--note"));
+  const wordsFile = takeFlag(args, "--words-file");
   const keepRaw = takeFlag(args, "--keep");
   const noPrune = takeBoolFlag(args, "--no-prune");
   const positionals = requirePositionals(args, 1, 1, DONE_HELP.split("\n")[0]);
   const id = requireId(positionals[0], "id");
   const keep = parseNonNegativeIntegerFlag("--keep", keepRaw, config.doneKeep);
+  const words = relayedCaptainWords(store, wordsFile, "done");
 
   const current = await store.get(id);
   if (!current) throw notFound(id, { globals: context?.suggestionGlobals });
 
-  const opts: { pr?: string; report?: string; note?: string } = {};
+  const opts: TransitionOpts = {};
   if (pr !== undefined) opts.pr = pr;
   if (report !== undefined) opts.report = report;
   if (note !== undefined) opts.note = note;
+  if (words !== undefined) opts.captainWords = words;
 
   if (current.state === "done") {
     const patch = doneMetadataPatch(pr, report, note);
+    // A relay of his words onto a closed row is checked, never dropped.
+    if (words !== undefined) patch.captainWords = words;
     const hasPatch = Object.keys(patch).length > 0;
     let task = current;
     let changed = false;
@@ -548,6 +561,7 @@ export async function unholdCommand(
   const { store } = requireCtx(context);
   const args = [...rawArgs];
   const json = takeBoolFlag(args, "--json");
+  const wordsFile = takeFlag(args, "--words-file");
   const positionals = requirePositionals(
     args,
     1,
@@ -555,14 +569,15 @@ export async function unholdCommand(
     UNHOLD_HELP.split("\n")[0],
   );
   const id = requireId(positionals[0], "id");
+  const words = relayedCaptainWords(store, wordsFile, "unhold");
 
   const current = await store.get(id);
   if (!current) throw notFound(id, { globals: context?.suggestionGlobals });
 
   const already = current.hold === undefined;
-  const task = already
-    ? current
-    : (await store.update(id, { hold: null })).task;
+  const patch: TaskPatch = { hold: null };
+  if (words !== undefined) patch.captainWords = words;
+  const task = already ? current : (await store.update(id, patch)).task;
   const all = (await store.list({})).items;
   return renderMutation({
     json,

@@ -125,6 +125,11 @@ export interface TaskPatch {
   hold?: Hold | null;
   priority?: number;
   meta?: Record<string, unknown>;
+  /**
+   * The captain's quoted words relayed with this write (`unhold
+   * --words-file`), for a backend that records them (`answers`).
+   */
+  captainWords?: string;
 }
 
 export type TaskUpdateChange =
@@ -155,6 +160,11 @@ export interface TransitionOpts {
   note?: string;
   /** ISO-ish date stamp; defaults to today. */
   date?: string;
+  /**
+   * The captain's quoted words relayed with the close (`done --words-file`),
+   * for a backend that records them (`answers`).
+   */
+  captainWords?: string;
 }
 
 /** A list query. `blocked`/`ready`/`held` derivation is computed in the CLI layer. */
