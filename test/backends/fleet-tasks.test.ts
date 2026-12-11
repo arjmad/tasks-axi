@@ -1992,8 +1992,15 @@ describe("fleet-tasks errors and wiring", () => {
     await startCommand(["work-1"], env(" 1440 "));
     expect(stub.writes().at(-1)?.body).toEqual({ lease_minutes: 1440 });
     expect(() => env("")).not.toThrow();
+    stub.row({ id: "work-2", lane: "ready" });
     for (const bad of ["4", "1441", "90.5", "1e3", "day"]) {
-      expect(() => env(bad)).toThrow(/5 to 1440 whole minutes/);
+      // A bad length refuses only the calls that send a lease, before any write.
+      const writes = stub.writes().length;
+      await expect(startCommand(["work-2"], env(bad))).rejects.toThrow(
+        /5 to 1440 whole minutes/,
+      );
+      expect(stub.writes().length).toBe(writes);
+      expect((await env(bad).store.list({})).items.length).toBe(2);
     }
   });
 

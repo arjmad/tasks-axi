@@ -1,7 +1,6 @@
 import {
   FLEET_TASKS_BACKEND,
   FleetTasksStore,
-  validLeaseMinutes,
 } from "./backends/fleet-tasks.js";
 import { MarkdownStore } from "./backends/markdown.js";
 import {
@@ -72,12 +71,17 @@ function optionalEnv<K extends string>(
   return trimmed ? ({ [key]: trimmed } as Record<K, string>) : {};
 }
 
-/** TASKS_AXI_FLEET_TASKS_LEASE_MINUTES as a lease length; unset or blank is none. */
+/**
+ * TASKS_AXI_FLEET_TASKS_LEASE_MINUTES as a lease length; unset or blank is
+ * none. A malformed value is kept (as NaN) for the store to refuse when it
+ * sends a lease, so it never blocks a read or a close.
+ */
 function leaseMinutesEnv(value: string | undefined): { leaseMinutes?: number } {
   const trimmed = value?.trim();
   if (!trimmed) return {};
-  const minutes = /^[0-9]+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
-  return { leaseMinutes: validLeaseMinutes(minutes) };
+  return {
+    leaseMinutes: /^[0-9]+$/.test(trimmed) ? Number(trimmed) : Number.NaN,
+  };
 }
 
 /** Narrow an optional context to a present one (the resolver always sets it). */

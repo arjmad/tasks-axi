@@ -604,7 +604,7 @@ export class FleetTasksStore implements Store {
     if (options.host) this.host = options.host;
     if (options.claim) this.claimGeneration = options.claim;
     if (options.leaseMinutes !== undefined) {
-      this.leaseMinutes = validLeaseMinutes(options.leaseMinutes);
+      this.leaseMinutes = options.leaseMinutes;
     }
     this.timeoutMs = options.timeoutMs ?? DEFAULT_FLEET_TASKS_TIMEOUT_MS;
     this.today = options.today ?? currentLocalDate;
@@ -1209,10 +1209,14 @@ export class FleetTasksStore implements Store {
     return row.start_active === true ? this.withLease(row) : row;
   }
 
-  /** A claim, start-active create or heartbeat body, with the lease length. */
+  /**
+   * A claim, start-active create or heartbeat body, with the lease length.
+   * The length is checked only here, so a bad setting refuses the calls that
+   * send it and never a read, close or release.
+   */
   private withLease(payload: Record<string, unknown>): Record<string, unknown> {
     if (this.leaseMinutes === undefined) return payload;
-    return { ...payload, lease_minutes: this.leaseMinutes };
+    return { ...payload, lease_minutes: validLeaseMinutes(this.leaseMinutes) };
   }
 
   private async postDep(id: string, dep: Dep): Promise<void> {
