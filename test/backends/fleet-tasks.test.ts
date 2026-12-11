@@ -1027,6 +1027,11 @@ describe("fleet-tasks writes", () => {
   it("renews this session's own lease through the heartbeat route", async () => {
     stub.row({ id: "work-1", lane: "ready" });
     await startCommand(["work-1"], ctxFor());
+    const listsBefore = stub.requests.filter(
+      (r) => r.method === "GET" && r.url.startsWith("/api/tasks?"),
+    ).length;
+    // start's own confirmation read the backlog, so the filter matches lists.
+    expect(listsBefore).toBeGreaterThan(0);
     const out = await renewCommand(
       ["work-1"],
       ctxFor({ claim: "gen-1", leaseMinutes: 1440 }),
@@ -1036,6 +1041,12 @@ describe("fleet-tasks writes", () => {
     );
     // The generation is printed once, at start, and never again.
     expect(out).not.toContain("gen-1");
+    // A plain renew reads only its own row, never the whole backlog.
+    expect(
+      stub.requests.filter(
+        (r) => r.method === "GET" && r.url.startsWith("/api/tasks?"),
+      ).length,
+    ).toBe(listsBefore);
     const beat = stub.writes().at(-1);
     expect(beat?.url).toBe("/api/tasks/work-1/heartbeat");
     expect(beat?.body).toEqual({ generation: "gen-1", lease_minutes: 1440 });

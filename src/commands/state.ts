@@ -201,15 +201,19 @@ export async function renewCommand(
     /^[0-9T:.Z+-]{1,40}$/.test(claim.lease_expires_at)
       ? ` until ${claim.lease_expires_at}`
       : "";
+  // Only --json needs the whole backlog (derived fields); a heartbeat caller
+  // renewing every claim must not pay a full read per renew.
   return renderMutation({
     json,
     confirm: `renew ${id} -> lease${until}`,
     already: false,
-    jsonPayload: {
-      ok: true,
-      action: "renew",
-      task: taskToJson(task, await listAfterWrite(store, task)),
-    },
+    jsonPayload: json
+      ? {
+          ok: true,
+          action: "renew",
+          task: taskToJson(task, await listAfterWrite(store, task)),
+        }
+      : {},
     suggestions: [],
   });
 }
