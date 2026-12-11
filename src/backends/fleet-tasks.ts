@@ -51,7 +51,9 @@ import { deriveLinks } from "./markdown-grammar.js";
  * `unhold`. The server's role decides which of them a token may use: the
  * edit and the lane move need a role above operator. A captain call's hold
  * changes only through its answer route, which needs his words, so `hold`
- * and `unhold` refuse a captain-owned row. An idea is the captain's build or
+ * and `unhold` refuse a captain-owned row, except a `hold --kind captain`
+ * with no date: it re-asks a live call or brings a deferred one back before
+ * its date, which the store allows without words. An idea is the captain's build or
  * skip, so a superuser token closes one (`done`) or lifts its inbox hold
  * (`unhold`) only with his words: `--words-file` carries them as the
  * `captain_words` of the done or lane-move call. The API has no route to
@@ -1054,7 +1056,8 @@ export class FleetTasksStore implements Store {
   /**
    * The lane move a hold change needs, or undefined when there is no hold to
    * change. A move whose lane is the row's own only edits options_json.
-   * Refuses a closed row, a captain call and a row in flight.
+   * Refuses a closed row, a row in flight, and any change to a captain call
+   * other than a live captain hold (a new reason, or an early bring-back).
    */
   private holdMove(
     row: FtRow,
@@ -1064,14 +1067,17 @@ export class FleetTasksStore implements Store {
     if (CLOSED_LANES.has(row.lane)) {
       throw unsupported("holding a closed task", FLEET_TASKS_BACKEND);
     }
-    // A live captain call may take a new reason, which stays a captain hold;
-    // deferring, lifting or re-kinding it is his answer, which needs his words.
-    const reasonOnly =
-      row.lane === "captain" &&
+    // A live captain call may take a new reason, and a deferred one may come
+    // back before its date (the store lets a superuser move a captain call
+    // into the captain lane without words); either way it stays a live captain
+    // hold. Deferring, lifting or re-kinding it is his answer, which needs his
+    // words.
+    const liveCaptainHold =
+      (row.lane === "captain" || row.lane === "scheduled") &&
       hold !== null &&
       hold.kind === "captain" &&
       !hold.until;
-    if (isCaptainRow(row) && !reasonOnly) {
+    if (isCaptainRow(row) && !liveCaptainHold) {
       throw new AxiError(
         `Task "${row.id}" is a captain call; its hold changes only through his answer, with his words`,
         "UNSUPPORTED",

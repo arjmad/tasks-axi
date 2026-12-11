@@ -60,6 +60,13 @@ interface StubRow {
   closed_at: string | null;
 }
 
+/** Apps' isCaptainTask (policy.js). */
+function isStubCaptainRow(row: StubRow): boolean {
+  return (
+    row.lane === "captain" || row.kind === "captain" || row.owner === "arjun"
+  );
+}
+
 interface StubClaim {
   task_id: string;
   claimed_by: string;
@@ -354,6 +361,16 @@ class StubFleetTasks {
         return fail(409, "lane_mismatch", `task ${row.id} is in ${row.lane}`);
       }
       const lane = String(input.lane);
+      // Apps' captain rule (policy.js assertCanMoveLane): a superuser moves a
+      // captain call to any lane but captain only with his words.
+      if (
+        this.role === "superuser" &&
+        isStubCaptainRow(row) &&
+        lane !== "captain" &&
+        !(typeof input.captain_words === "string" && input.captain_words.trim())
+      ) {
+        return fail(400, "captain_words_required", "captain_words required");
+      }
       // Apps' Ideas rule (policy.js assertCanMoveLane): a superuser closes an
       // idea, or readies one he has not approved, only with his words.
       const unapproved =
@@ -1586,10 +1603,117 @@ describe("fleet-tasks edits and holds", () => {
           ctxFor(),
         ),
       () => doneCommand(["call-1", "--note", "closed"], ctxFor()),
+      // A deferred call comes back early only as a live captain call: lifting,
+      // re-kinding or re-dating it is still his answer.
+      () =>
+        holdCommand(["later-1", "--reason", "x", "--kind", "parked"], ctxFor()),
+      () =>
+        holdCommand(
+          [
+            "later-1",
+            "--reason",
+            "x",
+            "--kind",
+            "future",
+            "--until",
+            "2027-01-05",
+          ],
+          ctxFor(),
+        ),
+      () =>
+        holdCommand(
+          [
+            "later-1",
+            "--reason",
+            "x",
+            "--kind",
+            "captain",
+            "--until",
+            "2027-01-05",
+          ],
+          ctxFor(),
+        ),
     ]) {
       await expect(run()).rejects.toMatchObject({ code: "UNSUPPORTED" });
     }
     expect(stub.requests.filter((r) => r.method !== "GET")).toEqual([]);
+  });
+
+  it("brings a deferred captain call back before its date, without his words", async () => {
+    stub.role = "superuser";
+    stub.row({
+      id: "later-1",
+      lane: "scheduled",
+      kind: "captain",
+      owner: "arjun",
+      wake_at: localNoon("2026-12-20"),
+      options_json: { ask: "A or B?", options: ["A", "B"] },
+    });
+    const out = await holdCommand(
+      ["later-1", "--reason", "captain call", "--kind", "captain"],
+      ctxFor(),
+    );
+    expect(out).toContain("ok: hold later-1");
+    // One lane move into captain: no wake date and no captain words.
+    expect(stub.writes().map((r) => [r.url, r.body])).toEqual([
+      [
+        "/api/tasks/later-1/lane",
+        {
+          lane: "captain",
+          expected_lane: "scheduled",
+          reason: "captain call",
+        },
+      ],
+    ]);
+    const row = stub.rows.get("later-1");
+    expect(row?.lane).toBe("captain");
+    expect(row?.owner).toBe("arjun");
+    // As on a live call, the hold's reason becomes the question; firstmate
+    // writes its own options_json right after.
+    expect(row?.options_json).toEqual({
+      ask: "captain call",
+      note: "captain call",
+      options: ["A", "B"],
+    });
+    expect((await ctxFor().store.get("later-1"))?.hold).toEqual({
+      reason: "captain call",
+      kind: "captain",
+    });
+  });
+
+  it("brings back a deferred captain call whose date has passed but has not woken", async () => {
+    stub.role = "superuser";
+    stub.row({
+      id: "later-1",
+      lane: "scheduled",
+      owner: "arjun",
+      wake_at: localNoon("2026-12-09"),
+      options_json: { ask: "A or B?" },
+    });
+    await holdCommand(
+      ["later-1", "--reason", "captain call", "--kind", "captain"],
+      ctxFor(),
+    );
+    expect(stub.rows.get("later-1")?.lane).toBe("captain");
+  });
+
+  it("leaves the early bring-back to the server's role check", async () => {
+    stub.role = "operator";
+    stub.row({
+      id: "later-1",
+      lane: "scheduled",
+      owner: "arjun",
+      wake_at: localNoon("2026-12-20"),
+    });
+    await expect(
+      holdCommand(
+        ["later-1", "--reason", "captain call", "--kind", "captain"],
+        ctxFor(),
+      ),
+    ).rejects.toMatchObject({
+      message: expect.stringContaining("gardener_only"),
+    });
+    expect(stub.rows.get("later-1")?.lane).toBe("scheduled");
   });
 
   it("re-holds a live captain call with a new reason, without a lane move", async () => {
