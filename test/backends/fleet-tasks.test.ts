@@ -1756,6 +1756,16 @@ describe("fleet-tasks idea answers relayed with his words", () => {
     );
     expect(again).toContain("already");
     expect(posts("done")).toHaveLength(2);
+    // Other words, or a row closed without his words, are refused, not
+    // reported as already stored.
+    writeFileSync(words, "Actually, build it.\n");
+    stub.row({ id: "idea-9", lane: "done", kind: "idea" });
+    for (const id of ["idea-1", "idea-9"]) {
+      await expect(
+        doneCommand([id, "--words-file", words], ctxFor()),
+      ).rejects.toMatchObject({ code: "CONFLICT" });
+    }
+    expect(posts("done")).toHaveLength(2);
   });
 
   it("readies an inbox idea with unhold --words-file, carrying his words", async () => {

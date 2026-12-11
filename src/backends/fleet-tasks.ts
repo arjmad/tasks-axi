@@ -526,6 +526,7 @@ function patchIsSatisfied(row: FtRow, patch: TaskPatch): boolean {
     if (key === "addBodyLines") {
       return (value as string[]).every((line) => proof.reason === line);
     }
+    if (key === "captainWords") return proof.captain_words === value;
     return false;
   });
 }
@@ -885,6 +886,16 @@ export class FleetTasksStore implements Store {
     // A retried `done --pr/--report/--note` on a closed row is checked against
     // the close proof Fleet Tasks stored, so it stays idempotent.
     if (patchIsSatisfied(row, patch)) return { task, changed: [] };
+    if (
+      CLOSED_LANES.has(row.lane) &&
+      patch.captainWords !== undefined &&
+      row.proof_json?.captain_words !== patch.captainWords
+    ) {
+      throw new AxiError(
+        `Task "${id}" is already ${row.lane}, and its close proof does not hold these captain words`,
+        "CONFLICT",
+      );
+    }
     if (CLOSED_LANES.has(row.lane) && (patch.addLinks || patch.addBodyLines)) {
       throw unsupported(
         "adding links or notes to a closed task (its close proof is final)",

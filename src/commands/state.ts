@@ -202,6 +202,8 @@ export async function doneCommand(
 
   if (current.state === "done") {
     const patch = doneMetadataPatch(pr, report, note);
+    // A relay of his words onto a closed row is checked, never dropped.
+    if (words !== undefined) patch.captainWords = words;
     const hasPatch = Object.keys(patch).length > 0;
     let task = current;
     let changed = false;
