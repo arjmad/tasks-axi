@@ -341,6 +341,9 @@ export class MarkdownStore implements Store {
       customStates: true,
       serverMintsIds: false,
       publicFollowups: true,
+      createMeta: [],
+      updateMeta: [],
+      answers: false,
     };
   }
 

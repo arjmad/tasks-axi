@@ -36,6 +36,33 @@ export interface Capabilities {
   serverMintsIds: boolean;
   /** Supports the durable, receipt-gated public-followup state machine. */
   publicFollowups: boolean;
+  /**
+   * Backend-native fields `add --meta <key>=<value>` may set at create time
+   * (passed through `TaskInput.meta`). Empty when the backend stores none.
+   */
+  createMeta: readonly string[];
+  /** Backend-native fields `update --meta <key>=<value>` may change. */
+  updateMeta: readonly string[];
+  /**
+   * Can it record a captain call's answer with the captain's own quoted
+   * words (`answer`)? A backend without it closes or releases a captain hold
+   * through `done` and `unhold` instead.
+   */
+  answers: boolean;
+}
+
+/** How a captain call's answer leaves the row. */
+export type CaptainAnswerAction = "close" | "release" | "defer";
+
+/** One captain answer: what he decided, in his own quoted words. */
+export interface CaptainAnswer {
+  /** The decision as the relaying agent records it. */
+  decision: string;
+  /** His own quoted words; never empty, never derived from `decision`. */
+  words: string;
+  action: CaptainAnswerAction;
+  /** YYYY-MM-DD the deferred call comes back (`defer` only). */
+  until?: string;
 }
 
 export interface PruneOptions {
@@ -88,4 +115,10 @@ export interface Store {
   prune?(options: PruneOptions): Promise<PruneResult>;
   /** Normalize the persisted view (markdown: rewrite every item canonically). */
   render?(): Promise<number>;
+  /** Record a captain call's answer (capability-gated: `answers`). */
+  /** `already` when the row already shows this answer (a retried relay). */
+  answer?(
+    id: string,
+    answer: CaptainAnswer,
+  ): Promise<{ task: Task; already: boolean }>;
 }

@@ -43,6 +43,7 @@ import {
   renderCommand,
 } from "./commands/maintain.js";
 import { homeCommand } from "./commands/home.js";
+import { ANSWER_HELP, answerCommand } from "./commands/answer.js";
 import {
   PUBLIC_FOLLOWUP_HELP,
   publicFollowupCommand,
@@ -63,10 +64,10 @@ type MainOptions = {
 };
 
 export const TOP_HELP = `usage: tasks-axi [command] [args] [flags]
-commands[19]:
-  (none)=dashboard, add, list, show, start, done, reopen, update, rm, block, unblock, hold, unhold, ready, public-followup, mv, prune, render, setup
+commands[20]:
+  (none)=dashboard, add, list, show, start, done, reopen, update, rm, block, unblock, hold, unhold, answer, ready, public-followup, mv, prune, render, setup
 flags[4]:
-  --backend <markdown|fleet-tasks> (after command), --file <path> (after command), --json (mutations: machine-readable result), --help, -v/-V/--version
+  --backend <markdown|fleet-tasks> (after command), --file <path> (after command), --json (mutations, list, show: machine-readable result), --help, -v/-V/--version
 examples:
   tasks-axi
   tasks-axi add homemux-h7 "owns HomeMux end to end" --kind secondmate --start
@@ -101,6 +102,7 @@ const COMMANDS: Record<string, CommandFn> = {
   unblock: withContext(unblockCommand),
   hold: withContext(holdCommand),
   unhold: withContext(unholdCommand),
+  answer: withContext(answerCommand),
   ready: withContext(readyCommand),
   "public-followup": withContext(publicFollowupCommand),
   mv: withContext(mvCommand),
@@ -127,6 +129,7 @@ const COMMAND_HELP: Record<string, string> = {
   unblock: UNBLOCK_HELP,
   hold: HOLD_HELP,
   unhold: UNHOLD_HELP,
+  answer: ANSWER_HELP,
   ready: READY_HELP,
   "public-followup": PUBLIC_FOLLOWUP_HELP,
   mv: MV_HELP,

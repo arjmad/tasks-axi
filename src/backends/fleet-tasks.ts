@@ -11,13 +11,14 @@ import type {
   TaskLink,
   TaskPatch,
   TaskQuery,
+  TaskUpdateChange,
   TaskUpdateResult,
   TransitionOpts,
 } from "../model.js";
 import { HOLD_KINDS } from "../model.js";
 import type { PublicFollowupMutation } from "../public-followup.js";
 import { PR_URL_EXPECTED } from "../pr-url.js";
-import type { Capabilities, Store } from "../store.js";
+import type { Capabilities, CaptainAnswer, Store } from "../store.js";
 import { deriveLinks } from "./markdown-grammar.js";
 
 /**
@@ -44,9 +45,14 @@ import { deriveLinks } from "./markdown-grammar.js";
  * The lane and the other Fleet Tasks columns ride in `meta`, verbatim.
  *
  * Writes use only the routes the API exposes: create, claim (start), done,
- * release (in flight back to queued) and add-dependency. The API has no
- * route to edit a row, delete one, drop an edge or reopen a closed row, so
- * those verbs return a structured UNSUPPORTED error before any write.
+ * release (in flight back to queued), add-dependency, the row edit (POST
+ * /api/tasks/:id/edit) behind `update`, and the lane move behind `hold` and
+ * `unhold`. The server's role decides which of them a token may use: the
+ * edit and the lane move need a role above operator. A captain call's hold
+ * changes only through its answer route, which needs his words, so `hold`
+ * and `unhold` refuse a captain-owned row. The API has no route to delete a
+ * row, drop an edge or reopen a closed row, so those verbs return a
+ * structured UNSUPPORTED error before any write.
  */
 
 export const FLEET_TASKS_BACKEND = "fleet-tasks";
@@ -63,6 +69,12 @@ export interface FleetTasksStoreOptions {
   token?: string;
   /** Sent as x-fleet-actor: who claims and closes (the server may override). */
   actor?: string;
+  /** Sent as x-fleet-session: the caller's session, recorded on its claims. */
+  session?: string;
+  /** Sent as x-fleet-harness (default `tasks-axi`): the agent harness. */
+  harness?: string;
+  /** Sent as x-fleet-host: the machine the caller runs on. */
+  host?: string;
   /**
    * The claim generation a previous `start` returned. `done` and `reopen`
    * of a claimed row need it; reads never return it.
@@ -165,6 +177,15 @@ const META_INPUTS = [
   "options_json",
 ] as const;
 
+/** Columns the row edit (POST /api/tasks/:id/edit) takes through `update --meta`. */
+const META_EDITS = [
+  "owner",
+  "due_at",
+  "batch_tag",
+  "asked_person",
+  "options_json",
+] as const;
+
 const DEP_TO_REL: Record<DepType, string> = {
   "blocked-by": "blocks",
   parent: "parent",
@@ -207,6 +228,16 @@ function priorityOf(value: string | null | undefined): number | undefined {
   return m ? Number(m[1]) : undefined;
 }
 
+/** Whether the row already shows <answer>: his words stored and its lane. */
+function answerApplied(row: FtRow, answer: CaptainAnswer): boolean {
+  if (row.proof_json?.captain_words !== answer.words) return false;
+  if (answer.action === "close") return row.lane === "done";
+  if (answer.action === "release") {
+    return !CLOSED_LANES.has(row.lane) && !isCaptainRow(row);
+  }
+  return row.lane === "scheduled" && dateOf(row.wake_at) === answer.until;
+}
+
 function isCaptainRow(row: FtRow): boolean {
   return (
     row.lane === "captain" || row.kind === "captain" || row.owner === "arjun"
@@ -216,7 +247,12 @@ function isCaptainRow(row: FtRow): boolean {
 function holdOf(row: FtRow, today: string): Hold | undefined {
   if (!(row.lane in LANE_HOLD_FALLBACK)) return undefined;
   const opts = row.options_json ?? {};
-  const text = [opts.ask, opts.note].find(
+  // A captain call's reason is its question; any other hold's is the note
+  // `hold` wrote, so a leftover question never masks a newer hold.
+  const order = isCaptainRow(row)
+    ? [opts.ask, opts.note]
+    : [opts.note, opts.ask];
+  const text = order.find(
     (v): v is string => typeof v === "string" && v.trim() !== "",
   );
   const hold: Hold = { reason: text ?? LANE_HOLD_FALLBACK[row.lane] };
@@ -322,6 +358,104 @@ export function rowToTask(
   return task;
 }
 
+/** A tasks-axi priority as a Fleet Tasks one (p0-p3). */
+function ftPriority(priority: number): string {
+  if (priority > 3) {
+    throw new AxiError(
+      `Fleet Tasks priorities are p0-p3; ${priority} has no lane`,
+      "VALIDATION_ERROR",
+      ["Pass --priority 0, 1, 2 or 3"],
+    );
+  }
+  return `p${Math.max(priority, 0)}`;
+}
+
+/** Where a structured hold puts a row: its lane, wake time, owner and options. */
+interface HoldPlacement {
+  lane: "captain" | "parked" | "scheduled";
+  wake_at?: string;
+  owner?: "arjun";
+  /**
+   * The options_json keys the hold sets; a null hold_kind leaves none. A
+   * captain hold's reason is its question, so it also sets ask.
+   */
+  options: { note: string; hold_kind: HoldKind | null; ask?: string };
+}
+
+function holdPlacement(hold: Hold): HoldPlacement {
+  const options: HoldPlacement["options"] = {
+    note: hold.reason,
+    hold_kind: null,
+  };
+  let placement: HoldPlacement;
+  if (hold.kind === "captain") {
+    options.ask = hold.reason;
+    placement = {
+      lane: hold.until ? "scheduled" : "captain",
+      owner: "arjun",
+      options,
+    };
+  } else {
+    // The lane implies future (scheduled) or parked; store any other kind.
+    const laneKind = hold.until ? "future" : "parked";
+    if (hold.kind && hold.kind !== laneKind) options.hold_kind = hold.kind;
+    placement = { lane: hold.until ? "scheduled" : "parked", options };
+  }
+  // Local midnight, so the row wakes on the date the caller named.
+  if (hold.until) {
+    placement.wake_at = new Date(`${hold.until}T00:00:00`).toISOString();
+  }
+  return placement;
+}
+
+/** options_json with a hold's keys merged in, or taken out for null. */
+function optionsWithHold(
+  current: Record<string, unknown> | null | undefined,
+  hold: HoldPlacement["options"] | null,
+): Record<string, unknown> | null {
+  const next: Record<string, unknown> = { ...(current ?? {}) };
+  delete next.note;
+  delete next.hold_kind;
+  if (hold) {
+    next.note = hold.note;
+    if (hold.hold_kind) next.hold_kind = hold.hold_kind;
+    if (hold.ask !== undefined) next.ask = hold.ask;
+  }
+  return Object.keys(next).length > 0 ? next : null;
+}
+
+/**
+ * options_json as an edit sends it: wake_lane is the server's (it stamps and
+ * clears it on lane moves, and keeps it through an edit that does not name
+ * it), so an edit never names it.
+ */
+function withoutWakeLane(options: unknown): unknown {
+  if (
+    !options ||
+    typeof options !== "object" ||
+    Array.isArray(options) ||
+    !("wake_lane" in options)
+  ) {
+    return options ?? null;
+  }
+  const next = { ...(options as Record<string, unknown>) };
+  delete next.wake_lane;
+  return Object.keys(next).length > 0 ? next : null;
+}
+
+/** JSON text with object keys sorted, so a jsonb read's key order is no change. */
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(value ?? null, (_key, v: unknown) =>
+    v && typeof v === "object" && !Array.isArray(v)
+      ? Object.fromEntries(
+          Object.entries(v as Record<string, unknown>).sort(([a], [b]) =>
+            a < b ? -1 : a > b ? 1 : 0,
+          ),
+        )
+      : v,
+  );
+}
+
 /** Build the POST /api/tasks body for a tasks-axi create. */
 export function taskInputToRow(input: TaskInput): Record<string, unknown> {
   const body: Record<string, unknown> = { id: input.id, title: input.title };
@@ -332,16 +466,7 @@ export function taskInputToRow(input: TaskInput): Record<string, unknown> {
   if (input.body !== undefined) body.body = input.body;
   if (input.kind !== undefined) body.kind = input.kind;
   if (input.repo !== undefined) body.repo = input.repo;
-  if (input.priority !== undefined) {
-    if (input.priority > 3) {
-      throw new AxiError(
-        `Fleet Tasks priorities are p0-p3; ${input.priority} has no lane`,
-        "VALIDATION_ERROR",
-        ["Pass --priority 0, 1, 2 or 3"],
-      );
-    }
-    body.priority = `p${Math.max(input.priority, 0)}`;
-  }
+  if (input.priority !== undefined) body.priority = ftPriority(input.priority);
   if (input.created) body.created_at = `${input.created}T00:00:00Z`;
   for (const key of META_INPUTS) {
     const value = input.meta?.[key];
@@ -353,26 +478,17 @@ export function taskInputToRow(input: TaskInput): Record<string, unknown> {
 
   const hold = input.hold;
   if (hold) {
-    const options =
+    const placement = holdPlacement(hold);
+    if (placement.owner) body.owner = placement.owner;
+    // A dated hold reaches `scheduled` through wake_at; the server picks it.
+    if (!hold.until) body.lane = placement.lane;
+    if (placement.wake_at) body.wake_at = placement.wake_at;
+    body.options_json = optionsWithHold(
       body.options_json && typeof body.options_json === "object"
-        ? { ...(body.options_json as Record<string, unknown>) }
-        : {};
-    options.note = hold.reason;
-    if (hold.kind === "captain") {
-      body.owner = "arjun";
-      if (!hold.until) body.lane = "captain";
-    } else {
-      if (hold.kind && hold.kind !== "parked" && hold.kind !== "future") {
-        options.hold_kind = hold.kind;
-      }
-      if (!hold.until) body.lane = "parked";
-      if (!hold.until && hold.kind === "future") options.hold_kind = "future";
-    }
-    // Local midnight, so the row wakes on the date the caller named.
-    if (hold.until) {
-      body.wake_at = new Date(`${hold.until}T00:00:00`).toISOString();
-    }
-    body.options_json = options;
+        ? (body.options_json as Record<string, unknown>)
+        : null,
+      placement.options,
+    );
     delete body.start_active;
   }
   return body;
@@ -420,6 +536,9 @@ export class FleetTasksStore implements Store {
   private readonly base: string;
   private readonly token?: string;
   private readonly actor?: string;
+  private readonly session?: string;
+  private readonly harness: string;
+  private readonly host?: string;
   private readonly claimGeneration?: string;
   private readonly timeoutMs: number;
   private readonly today: () => string;
@@ -446,6 +565,9 @@ export class FleetTasksStore implements Store {
     this.base = options.url.replace(/\/+$/, "");
     if (options.token) this.token = options.token;
     if (options.actor) this.actor = options.actor;
+    if (options.session) this.session = options.session;
+    this.harness = options.harness || "tasks-axi";
+    if (options.host) this.host = options.host;
     if (options.claim) this.claimGeneration = options.claim;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_FLEET_TASKS_TIMEOUT_MS;
     this.today = options.today ?? currentLocalDate;
@@ -466,7 +588,59 @@ export class FleetTasksStore implements Store {
       customStates: true,
       serverMintsIds: false,
       publicFollowups: false,
+      createMeta: META_INPUTS,
+      updateMeta: META_EDITS,
+      answers: true,
     };
+  }
+
+  /**
+   * Relay a captain call's answer through POST /api/tasks/:id/answer, with
+   * his quoted words as `captain_words` (the store refuses an answer without
+   * them from any role but captain). `close` closes the row, `release` puts it
+   * back in ready as fleet work, and `defer` schedules it to come back to him
+   * at local midnight on `until`.
+   */
+  async answer(
+    id: string,
+    answer: CaptainAnswer,
+  ): Promise<{ task: Task; already: boolean }> {
+    const current = await this.requireShow(id);
+    // A retried relay whose answer the store already took is a no-op.
+    if (answerApplied(current.task, answer)) {
+      return { task: this.toTask(current), already: true };
+    }
+    if (CLOSED_LANES.has(current.task.lane)) {
+      throw new AxiError(
+        `Task "${id}" is already ${current.task.lane}`,
+        "CONFLICT",
+      );
+    }
+    if (!isCaptainRow(current.task)) {
+      throw new AxiError(
+        `Task "${id}" is not a captain call`,
+        "VALIDATION_ERROR",
+        [
+          `Close it with \`tasks-axi done ${id}\` or lift its hold with \`tasks-axi unhold ${id}\``,
+        ],
+      );
+    }
+    const payload: Record<string, unknown> = {
+      decision: answer.decision,
+      captain_words: answer.words,
+      action: answer.action,
+    };
+    if (answer.action === "defer") {
+      if (!answer.until) {
+        throw new AxiError(
+          "a deferred answer needs its date",
+          "VALIDATION_ERROR",
+        );
+      }
+      payload.wake_at = new Date(`${answer.until}T00:00:00`).toISOString();
+    }
+    await this.request("POST", this.taskPath(id, "answer"), payload);
+    return { task: this.toTask(await this.requireShow(id)), already: false };
   }
 
   // -------------------------------------------------------------------------
@@ -480,10 +654,12 @@ export class FleetTasksStore implements Store {
   ): Promise<T> {
     const headers: Record<string, string> = {
       Accept: "application/json",
-      "x-fleet-harness": "tasks-axi",
+      "x-fleet-harness": this.harness,
     };
     if (this.token) headers.Authorization = `Bearer ${this.token}`;
     if (this.actor) headers["x-fleet-actor"] = this.actor;
+    if (this.session) headers["x-fleet-session"] = this.session;
+    if (this.host) headers["x-fleet-host"] = this.host;
     if (payload !== undefined) headers["Content-Type"] = "application/json";
 
     let res: Response;
@@ -700,15 +876,180 @@ export class FleetTasksStore implements Store {
   }
 
   async update(id: string, patch: TaskPatch): Promise<TaskUpdateResult> {
-    // The API cannot edit a row, so only a patch the row already satisfies
-    // succeeds, which keeps a retried `done --pr/--report/--note` idempotent.
     const current = await this.requireShow(id);
+    const row = current.task;
     const task = this.toTask(current);
-    if (patchIsSatisfied(current.task, patch)) return { task, changed: [] };
-    throw unsupported(
-      "editing a task (the Fleet Tasks API has no update route)",
-      FLEET_TASKS_BACKEND,
+    // A retried `done --pr/--report/--note` on a closed row is checked against
+    // the close proof Fleet Tasks stored, so it stays idempotent.
+    if (patchIsSatisfied(row, patch)) return { task, changed: [] };
+    if (CLOSED_LANES.has(row.lane) && (patch.addLinks || patch.addBodyLines)) {
+      throw unsupported(
+        "adding links or notes to a closed task (its close proof is final)",
+        FLEET_TASKS_BACKEND,
+      );
+    }
+    if (patch.kind !== undefined && patch.kind !== row.kind) {
+      throw unsupported(
+        "changing a task's kind (the row edit has no kind)",
+        FLEET_TASKS_BACKEND,
+      );
+    }
+    if (patch.archiveBody) {
+      throw unsupported(
+        "--archive-body (Fleet Tasks keeps no note archive)",
+        FLEET_TASKS_BACKEND,
+      );
+    }
+
+    const changed = new Set<TaskUpdateChange>();
+    const edit: Record<string, unknown> = {};
+    let title = row.title;
+    if (patch.title !== undefined && patch.title !== task.title) {
+      title = patch.title;
+      changed.add("title");
+    }
+    // Links live in the prose, as on create.
+    const links = (patch.addLinks ?? []).filter(
+      (link) => !task.links.some((l) => l.url === link.url),
     );
+    if (links.length > 0) {
+      title = `${title} ${links.map((l) => l.url).join(" ")}`;
+      changed.add("links");
+    }
+    if (title !== row.title) edit.title = title;
+
+    // addBodyLines comes only from a retried `done --note` on a closed row,
+    // which patchIsSatisfied or the closed-row refusal above has answered.
+    if (patch.body !== undefined && patch.body !== (row.body ?? "")) {
+      edit.body = patch.body;
+      changed.add("body");
+    }
+    if (patch.repo !== undefined && patch.repo !== (row.repo ?? undefined)) {
+      edit.repo = patch.repo;
+      changed.add("repo");
+    }
+    if (patch.priority !== undefined) {
+      const priority = ftPriority(patch.priority);
+      if (priority !== row.priority) {
+        edit.priority = priority;
+        changed.add("priority");
+      }
+    }
+    for (const [key, value] of Object.entries(patch.meta ?? {})) {
+      if (!(META_EDITS as readonly string[]).includes(key)) {
+        throw new AxiError(
+          `Fleet Tasks cannot edit ${key}`,
+          "VALIDATION_ERROR",
+          [`Editable: ${META_EDITS.join(", ")}`],
+        );
+      }
+      const sent = key === "options_json" ? withoutWakeLane(value) : value;
+      const stored =
+        key === "options_json"
+          ? withoutWakeLane(row.options_json)
+          : row[key as keyof FtRow];
+      if (canonicalJson(sent) !== canonicalJson(stored)) {
+        edit[key] = sent;
+        changed.add("meta");
+      }
+    }
+
+    // A hold is a lane: the edit carries its reason and kind in options_json
+    // (and the owner for a captain hold), then the lane move places the row.
+    let move: Record<string, unknown> | undefined;
+    if (patch.hold !== undefined) {
+      move = this.holdMove(row, task, patch.hold);
+      if (move) {
+        const placement = patch.hold ? holdPlacement(patch.hold) : undefined;
+        const options = optionsWithHold(
+          (edit.options_json ?? row.options_json) as
+            | Record<string, unknown>
+            | null
+            | undefined,
+          placement?.options ?? null,
+        );
+        const sent = withoutWakeLane(options);
+        if (
+          canonicalJson(sent) !==
+          canonicalJson(withoutWakeLane(row.options_json))
+        ) {
+          edit.options_json = sent;
+        }
+        if (placement?.owner && row.owner !== placement.owner) {
+          edit.owner = placement.owner;
+        }
+        changed.add("hold");
+      }
+    }
+
+    // The lane moves first: an edit that made the row captain-owned before a
+    // failed move would leave a row both hold verbs then refuse. A row already
+    // in the hold's lane moves only to take a new wake date.
+    if (
+      move &&
+      (move.lane !== row.lane ||
+        (move.wake_at !== undefined &&
+          Date.parse(String(move.wake_at)) !== Date.parse(row.wake_at ?? "")))
+    ) {
+      await this.request("POST", this.taskPath(id, "lane"), move);
+    }
+    if (Object.keys(edit).length > 0) {
+      await this.request("POST", this.taskPath(id, "edit"), edit);
+    }
+    if (changed.size === 0) return { task, changed: [] };
+    return {
+      task: this.toTask(await this.requireShow(id)),
+      changed: [...changed],
+    };
+  }
+
+  /**
+   * The lane move a hold change needs, or undefined when there is no hold to
+   * change. A move whose lane is the row's own only edits options_json.
+   * Refuses a closed row, a captain call and a row in flight.
+   */
+  private holdMove(
+    row: FtRow,
+    task: Task,
+    hold: Hold | null,
+  ): Record<string, unknown> | undefined {
+    if (CLOSED_LANES.has(row.lane)) {
+      throw unsupported("holding a closed task", FLEET_TASKS_BACKEND);
+    }
+    // A live captain call may take a new reason, which stays a captain hold;
+    // deferring, lifting or re-kinding it is his answer, which needs his words.
+    const reasonOnly =
+      row.lane === "captain" &&
+      hold !== null &&
+      hold.kind === "captain" &&
+      !hold.until;
+    if (isCaptainRow(row) && !reasonOnly) {
+      throw new AxiError(
+        `Task "${row.id}" is a captain call; its hold changes only through his answer, with his words`,
+        "UNSUPPORTED",
+        [
+          `Relay his answer with \`tasks-axi answer ${row.id} --words-file <his words> --decision <text> [--release | --until YYYY-MM-DD]\``,
+        ],
+      );
+    }
+    if (task.state === "in_flight") {
+      throw new AxiError(
+        `Task "${row.id}" is in flight; release its claim before holding it`,
+        "CONFLICT",
+      );
+    }
+    if (hold === null) {
+      if (!task.hold) return undefined;
+      return { lane: "ready", expected_lane: row.lane, reason: "unhold" };
+    }
+    const placement = holdPlacement(hold);
+    const move: Record<string, unknown> = {
+      lane: placement.lane,
+      expected_lane: row.lane,
+      reason: hold.reason,
+    };
+    if (placement.wake_at) move.wake_at = placement.wake_at;
+    return move;
   }
 
   async remove(id: string): Promise<Task> {
@@ -747,6 +1088,15 @@ export class FleetTasksStore implements Store {
     }
 
     if (to === "done") {
+      if (isCaptainRow(current.task)) {
+        throw new AxiError(
+          `Task "${id}" is a captain call; it closes only through his answer, with his words`,
+          "UNSUPPORTED",
+          [
+            `Relay his answer with \`tasks-axi answer ${id} --words-file <his words> --decision <text>\``,
+          ],
+        );
+      }
       const proof: Record<string, string> = {};
       if (opts.pr) proof.pr_url = requireTypedLink("pr", opts.pr);
       if (opts.report)

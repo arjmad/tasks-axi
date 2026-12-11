@@ -20,6 +20,8 @@ export interface SuggestionContext {
   held?: boolean;
   /** A one-time claim generation the next `done` must carry (fleet-tasks). */
   claim?: string;
+  /** The hold is a captain call that only his answer lifts (fleet-tasks). */
+  captainAnswer?: boolean;
   globals?: SuggestionGlobals;
   filters?: SuggestionFilters;
 }
@@ -151,7 +153,9 @@ const table: Entry[] = [
   {
     match: (c) => c.action === "hold",
     lines: (c) => [
-      `Run \`tasks-axi unhold ${c.id}\` to resume dispatch`,
+      c.captainAnswer
+        ? `Run \`tasks-axi answer ${c.id} --words-file <his words> --decision <text>\` when he answers`
+        : `Run \`tasks-axi unhold ${c.id}\` to resume dispatch`,
       "Run `tasks-axi ready --include-held` to review paused work",
     ],
   },

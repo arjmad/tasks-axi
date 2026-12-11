@@ -134,6 +134,7 @@ Use `ready --include-held` to show dispatchable ready work and a separate `held`
 Use `list --state held` or `list --fields held,hold_reason,hold_kind,hold_until` when you need to scan active hold state directly.
 Pass `--json` to any mutation for a machine-readable result object (`{ "ok": true, "action": …, "task": { … } }` or operation-specific result fields) instead of TOON, so an agent can confirm a write deterministically without a follow-up read.
 For `mv`, a single task returns `id`, while a multi-task move returns first-occurrence-ordered, deduplicated `ids`, plus `from` and `to`.
+`list --json` and `show <id> --json` are the machine-readable reads: `{ "count", "total", "tasks": [ … ] }` and `{ "task": { … } }`, each task in full (body, deps, hold, links, `meta`, and the derived `blocked`, `blocked_by` and `held`), whatever the backend.
 
 Run `tasks-axi --help` for the command list, or `tasks-axi <command> --help` for per-command usage.
 
@@ -267,6 +268,9 @@ Backends sit behind a narrow `Store` interface, so each one slots in without tou
 | URL                                  | `TASKS_AXI_FLEET_TASKS_URL`, else `[fleet-tasks] url` in `~/.tasks-axi/config.toml`, else `http://127.0.0.1:3109` |
 | Bearer token                         | `TASKS_AXI_FLEET_TASKS_TOKEN` (environment only, never config)                                                    |
 | Actor (`x-fleet-actor`)              | `TASKS_AXI_FLEET_TASKS_ACTOR`; the server's default for the token when unset                                      |
+| Session (`x-fleet-session`)          | `TASKS_AXI_FLEET_TASKS_SESSION`; not sent when unset                                                              |
+| Harness (`x-fleet-harness`)          | `TASKS_AXI_FLEET_TASKS_HARNESS`, else `tasks-axi`                                                                 |
+| Host (`x-fleet-host`)                | `TASKS_AXI_FLEET_TASKS_HOST`; the server's default when unset                                                     |
 | Claim generation for `done`/`reopen` | `TASKS_AXI_FLEET_TASKS_CLAIM`                                                                                     |
 | Request timeout                      | `TASKS_AXI_FLEET_TASKS_TIMEOUT_MS` (default 10000)                                                                |
 
@@ -283,14 +287,23 @@ Each lane maps onto a state, and lanes that keep a row out of dispatch map onto 
 | `done`, `dropped` | done; `meta.lane` says which                                                                                |
 
 A project `.tasks.toml` may select the backend but not the URL, because the URL decides where the token goes.
-The hold reason is `options_json.ask`, else `options_json.note`, else the lane.
+The hold reason is `options_json.note`, else `options_json.ask`, else the lane; on a captain-owned row the question (`ask`) comes first.
 Every Fleet Tasks column the model has no field for (lane, domain, owner, due date, options, proof, claim) is in `meta`, which `--json` output carries.
+`add --meta <key>=<value>` (repeatable) sets one of those columns at create time: `domain`, `owner`, `effort_class`, `dedupe_key`, `brain_slug`, `wake_at`, `due_at`, `expires_at`, `batch_tag`, `asked_person`, `asked_ref` or `options_json`; a value that opens with `{` or `[` is parsed as JSON.
+So `add <id> "<title>" --kind captain --meta 'options_json={"ask":"…","options":["A","B"],"recommended":"A"}'` files a captain call with its choices, which the server puts in the `captain` lane.
+The markdown backend stores no such columns, so it refuses `--meta`.
 
-Writes use only the API's own routes: `add` creates the row (and its `--blocked-by` edges), `start` claims it, `done` closes it (`--pr` / `--report` become its proof, `--note` its reason), `reopen` releases a claim, and `block` adds an edge.
+Writes use only the API's own routes: `add` creates the row (and its `--blocked-by` edges), `start` claims it, `done` closes it (`--pr` / `--report` become its proof, `--note` its reason), `reopen` releases a claim, `block` adds an edge, `update` edits the row (`POST /api/tasks/:id/edit`), and `hold` / `unhold` move its lane (`POST /api/tasks/:id/lane`).
+`update` sends the title, body, repo and priority, `--pr`/`--report` appended to the title, and `--meta <key>=<value>` for `owner`, `due_at`, `batch_tag`, `asked_person` or `options_json` (an empty value clears one); it cannot change the kind or archive a body.
+`hold` first moves the row, `--kind captain` to `captain` (owner `arjun`), a dated hold to `scheduled` with `wake_at`, any other to `parked`, then records its reason in `options_json.note` (a captain hold's also in `ask`, its question) and, when the lane does not imply it, its kind as `options_json.hold_kind`. An edit never sends `options_json.wake_lane`, which Apps owns. `unhold` moves a held row, inbox rows included, to `ready` and drops that note.
+The server's role decides who may edit or move a lane; an operator token gets `FORBIDDEN`.
+A captain call (a captain-owned row) is answered only with his words, so `done`, `unhold` and any `hold` other than a new `--kind captain` reason on a live call refuse one and name `answer`; `hold` also refuses a closed row and a row in flight.
+`answer <id> --words-file <path> (--decision <text> | --decision-file <path>)` relays his answer through `POST /api/tasks/:id/answer`: his quoted words, read verbatim from the file, go as `captain_words` and the server stores them in `proof_json`. It closes the call; `--release` puts it back in `ready` as fleet work and `--until YYYY-MM-DD` defers it to `scheduled`, still his. It refuses empty words before any write, a row that is not a captain call, and a closed row; the markdown backend refuses `answer`, since `done` and `unhold` close and release its captain holds.
+An `owner` edit must agree with the lane (a `captain`-lane row stays `arjun`; a `ready`, `inbox` or `active` row stays `fleet`), and the server refuses one that takes `arjun` off a deferred call, since that answers him.
 `start` prints the claim's `generation` once, as `(claim <generation>)` and in `--json` `meta.claim`; pass it back in `TASKS_AXI_FLEET_TASKS_CLAIM` to close or release that claim.
 `start` on a row another worker holds a live lease on fails with `CONFLICT`; on this actor's own lease (`TASKS_AXI_FLEET_TASKS_ACTOR`) it is an idempotent `already`.
-The server decides the lane, so an operator's new row lands in `inbox` and reads as held.
-The API has no route to edit, delete or reopen a closed row, or to drop an edge, so `update`, `hold`, `unhold`, `unblock`, `rm`, `mv`, `prune`, `render`, `reopen` of a done row and public follow-ups fail with `UNSUPPORTED` before anything is written.
+The server decides the lane: an operator's new row lands in `inbox` and reads as held; a superuser's lands where it asks (`ready` by default), except that a new `noticed` or `idea` row always lands in `inbox`.
+The API has no route to delete or reopen a closed row, or to drop an edge, so `unblock`, `rm`, `mv`, `prune`, `render`, `reopen` of a done row and public follow-ups fail with `UNSUPPORTED` before anything is written.
 
 ## Development
 

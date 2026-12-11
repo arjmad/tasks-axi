@@ -371,7 +371,7 @@ function parseHoldKind(value: string | undefined): HoldKind | undefined {
   return checked as HoldKind;
 }
 
-function parseDateFlag(
+export function parseDateFlag(
   flag: string,
   value: string | undefined,
 ): string | undefined {
@@ -527,6 +527,8 @@ export async function holdCommand(
         : getSuggestions({
             action: "hold",
             id,
+            captainAnswer:
+              task.hold?.kind === "captain" && store.capabilities().answers,
             globals: context?.suggestionGlobals,
           }),
   });
