@@ -1,6 +1,7 @@
 import type { PublicFollowupMutation } from "./public-followup.js";
 import type {
   Dep,
+  Hold,
   State,
   Task,
   TaskInput,
@@ -50,13 +51,6 @@ export interface Capabilities {
    * through `done` and `unhold` instead, and refuses `--words-file`.
    */
   answers: boolean;
-  /**
-   * Is a hold a server-side placement the read model cannot fully show (a
-   * Fleet Tasks lane, whose passed wake date reads as no date)? Then `hold`
-   * always asks the backend, and answers `already` only when its update
-   * changed nothing.
-   */
-  serverHolds: boolean;
 }
 
 /** How a captain call's answer leaves the row. */
@@ -135,4 +129,10 @@ export interface Store {
    * claim without its generation. Absent elsewhere.
    */
   renew?(id: string): Promise<Record<string, unknown>>;
+  /**
+   * False when a hold equal to the shown one is still not in place, because
+   * the shown hold cannot tell (fleet-tasks: a deferred captain call whose
+   * wake date has passed reads like a live one). Absent: the shown hold tells.
+   */
+  holdInPlace?(task: Task, hold: Hold): boolean;
 }

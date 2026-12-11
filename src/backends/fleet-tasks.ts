@@ -630,7 +630,6 @@ export class FleetTasksStore implements Store {
       createMeta: META_INPUTS,
       updateMeta: META_EDITS,
       answers: true,
-      serverHolds: true,
     };
   }
 
@@ -1006,24 +1005,11 @@ export class FleetTasksStore implements Store {
 
     // A hold is a lane: the edit carries its reason and kind in options_json
     // (and the owner for a captain hold), then the lane move places the row.
-    // The lane moves first: an edit that made the row captain-owned before a
-    // failed move would leave a row both hold verbs then refuse. A row already
-    // in the hold's lane moves only to take a new wake date.
     let move: Record<string, unknown> | undefined;
-    let laneMoves = false;
     if (patch.hold !== undefined) {
       move = this.holdMove(row, task, patch.hold);
       if (move && patch.captainWords) move.captain_words = patch.captainWords;
       if (move) {
-        // A hold's date is a day, so a wake time already on that day (noon,
-        // as Launchpad writes it) is kept.
-        laneMoves =
-          move.lane !== row.lane ||
-          (move.wake_at !== undefined &&
-            dateOf(String(move.wake_at)) !== dateOf(row.wake_at));
-        // Only a write is a change, so a hold already in place, lane and
-        // options both, reports none (the CLI's `already`).
-        let holdWrites = laneMoves;
         const placement = patch.hold ? holdPlacement(patch.hold) : undefined;
         const options = optionsWithHold(
           (edit.options_json ?? row.options_json) as
@@ -1038,17 +1024,23 @@ export class FleetTasksStore implements Store {
           canonicalJson(withoutWakeLane(row.options_json))
         ) {
           edit.options_json = sent;
-          holdWrites = true;
         }
         if (placement?.owner && row.owner !== placement.owner) {
           edit.owner = placement.owner;
-          holdWrites = true;
         }
-        if (holdWrites) changed.add("hold");
+        changed.add("hold");
       }
     }
 
-    if (move && laneMoves) {
+    // The lane moves first: an edit that made the row captain-owned before a
+    // failed move would leave a row both hold verbs then refuse. A row already
+    // in the hold's lane moves only to take a new wake date.
+    if (
+      move &&
+      (move.lane !== row.lane ||
+        (move.wake_at !== undefined &&
+          Date.parse(String(move.wake_at)) !== Date.parse(row.wake_at ?? "")))
+    ) {
       await this.request("POST", this.taskPath(id, "lane"), move);
     }
     if (Object.keys(edit).length > 0) {
@@ -1059,6 +1051,19 @@ export class FleetTasksStore implements Store {
       task: this.toTask(await this.requireShow(id)),
       changed: [...changed],
     };
+  }
+
+  /**
+   * A deferred captain call whose wake date has passed shows the same hold as
+   * a live one until the gardener wakes it, so an undated captain hold on a
+   * row still in scheduled is not yet in place: it brings the call back.
+   */
+  holdInPlace(task: Task, hold: Hold): boolean {
+    return !(
+      task.meta?.lane === "scheduled" &&
+      hold.kind === "captain" &&
+      !hold.until
+    );
   }
 
   /**

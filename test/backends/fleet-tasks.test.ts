@@ -1697,7 +1697,7 @@ describe("fleet-tasks edits and holds", () => {
     expect(stub.rows.get("later-1")?.lane).toBe("captain");
   });
 
-  it("asks the store, not the read model, whether a hold is already in place", async () => {
+  it("brings back a woken-date call even when its shown hold matches", async () => {
     stub.role = "superuser";
     // A passed wake date reads as no date, so this deferred call shows the
     // same hold as the request; the row still has to move.
@@ -1716,42 +1716,25 @@ describe("fleet-tasks edits and holds", () => {
     ) as { already?: boolean };
     expect(moved.already).toBeUndefined();
     expect(stub.rows.get("later-1")?.lane).toBe("captain");
-
-    // A lane move whose edit never landed: the retry sends the missing note.
-    stub.row({
-      id: "half-1",
-      lane: "captain",
-      owner: "arjun",
-      options_json: { ask: "A or B?" },
-    });
-    const retried = JSON.parse(
-      await holdCommand(
-        ["half-1", "--reason", "A or B?", "--kind", "captain", "--json"],
-        ctxFor(),
-      ),
-    ) as { already?: boolean };
-    expect(retried.already).toBeUndefined();
-    expect(stub.rows.get("half-1")?.options_json).toEqual({
-      ask: "A or B?",
-      note: "A or B?",
-    });
-
-    // Once lane and options are in place, the same hold is a no-op.
-    const before = stub.requests.length;
-    const again = JSON.parse(
-      await holdCommand(
-        ["half-1", "--reason", "A or B?", "--kind", "captain", "--json"],
-        ctxFor(),
-      ),
-    ) as { already?: boolean };
-    expect(again.already).toBe(true);
-    expect(
-      stub.requests.slice(before).filter((r) => r.method !== "GET"),
-    ).toEqual([]);
   });
 
   it("answers already, with no write, for a hold equal to the one shown", async () => {
     stub.role = "superuser";
+    // A live call's own note survives a replay of its shown hold.
+    stub.row({
+      id: "call-1",
+      lane: "captain",
+      owner: "arjun",
+      options_json: { ask: "A or B?", note: "Keep the original quote" },
+    });
+    stub.row({ id: "inbox-1", lane: "inbox" });
+    // An overdue non-captain row stays on the scheduled wake path.
+    stub.row({
+      id: "overdue-1",
+      lane: "scheduled",
+      wake_at: localNoon("2026-12-09"),
+      options_json: { note: "after the sale" },
+    });
     stub.row({
       id: "later-1",
       lane: "scheduled",
@@ -1782,6 +1765,15 @@ describe("fleet-tasks edits and holds", () => {
         "2026-12-20",
       ],
       ["parked-call", "--reason", "Which vendor?", "--kind", "captain"],
+      ["call-1", "--reason", "A or B?", "--kind", "captain"],
+      [
+        "inbox-1",
+        "--reason",
+        "in the Fleet Tasks inbox lane, awaiting triage",
+        "--kind",
+        "external",
+      ],
+      ["overdue-1", "--reason", "after the sale", "--kind", "future"],
       [
         "soon-1",
         "--reason",
@@ -1799,6 +1791,11 @@ describe("fleet-tasks edits and holds", () => {
     }
     expect(stub.requests.filter((r) => r.method !== "GET")).toEqual([]);
     expect(stub.rows.get("soon-1")?.wake_at).toBe(localNoon("2026-12-20"));
+    expect(stub.rows.get("call-1")?.options_json?.note).toBe(
+      "Keep the original quote",
+    );
+    expect(stub.rows.get("inbox-1")?.lane).toBe("inbox");
+    expect(stub.rows.get("overdue-1")?.lane).toBe("scheduled");
   });
 
   it("leaves the early bring-back to the server's role check", async () => {
