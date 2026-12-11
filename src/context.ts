@@ -1,6 +1,7 @@
 import {
   FLEET_TASKS_BACKEND,
   FleetTasksStore,
+  validLeaseMinutes,
 } from "./backends/fleet-tasks.js";
 import { MarkdownStore } from "./backends/markdown.js";
 import {
@@ -55,6 +56,7 @@ function createStore(config: ResolvedConfig, env: NodeJS.ProcessEnv): Store {
       ...optionalEnv("harness", env.TASKS_AXI_FLEET_TASKS_HARNESS),
       ...optionalEnv("host", env.TASKS_AXI_FLEET_TASKS_HOST),
       ...optionalEnv("claim", env.TASKS_AXI_FLEET_TASKS_CLAIM),
+      ...leaseMinutesEnv(env.TASKS_AXI_FLEET_TASKS_LEASE_MINUTES),
     });
   }
   throw new AxiError(`Unsupported backend "${config.backend}"`, "UNSUPPORTED", [
@@ -68,6 +70,14 @@ function optionalEnv<K extends string>(
 ): Partial<Record<K, string>> {
   const trimmed = value?.trim();
   return trimmed ? ({ [key]: trimmed } as Record<K, string>) : {};
+}
+
+/** TASKS_AXI_FLEET_TASKS_LEASE_MINUTES as a lease length; unset or blank is none. */
+function leaseMinutesEnv(value: string | undefined): { leaseMinutes?: number } {
+  const trimmed = value?.trim();
+  if (!trimmed) return {};
+  const minutes = /^[0-9]+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  return { leaseMinutes: validLeaseMinutes(minutes) };
 }
 
 /** Narrow an optional context to a present one (the resolver always sets it). */

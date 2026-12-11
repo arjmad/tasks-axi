@@ -26,6 +26,7 @@ import { publicFollowupCommand } from "../../src/commands/public-followup.js";
 import {
   doneCommand,
   holdCommand,
+  renewCommand,
   mvCommand,
   readyCommand,
   reopenCommand,
@@ -438,6 +439,25 @@ class StubFleetTasks {
       };
       return send(200, { task: row });
     }
+    if (action === "heartbeat") {
+      const claim = this.claims.get(row.id);
+      if (!claim)
+        return fail(409, "not_claimed", `task ${row.id} has no active claim`);
+      if (Date.parse(claim.lease_expires_at) <= NOW) {
+        return fail(409, "lease_expired", "claim lease has expired");
+      }
+      if (input.generation !== claim.generation) {
+        return fail(
+          409,
+          "claim_generation_mismatch",
+          "claim generation does not match",
+        );
+      }
+      const minutes = Number(input.lease_minutes ?? 60);
+      claim.lease_expires_at = new Date(NOW + minutes * 60_000).toISOString();
+      // Like apps/tasks, the heartbeat answers with the whole claim row.
+      return send(200, { claim: { ...claim, session_ref: "s-1" } });
+    }
     if (action === "release") {
       const claim = this.claims.get(row.id);
       if (!claim)
@@ -512,13 +532,16 @@ function localNoon(date: string): string {
 }
 
 function ctxFor(
-  options: { claim?: string; token?: string } = {},
+  options: { claim?: string; token?: string; leaseMinutes?: number } = {},
 ): TasksContext {
   const store = new FleetTasksStore({
     url: stub.url,
     actor: "tester",
     ...(options.token ? { token: options.token } : {}),
     ...(options.claim ? { claim: options.claim } : {}),
+    ...(options.leaseMinutes !== undefined
+      ? { leaseMinutes: options.leaseMinutes }
+      : {}),
     today: () => "2026-12-10",
     now: () => NOW,
   });
@@ -983,6 +1006,70 @@ describe("fleet-tasks writes", () => {
     expect(
       (shown?.meta?.claim as Record<string, unknown>).generation,
     ).toBeUndefined();
+  });
+
+  it("asks for the configured lease on start and on add --start only", async () => {
+    stub.row({ id: "plain-1", lane: "ready" });
+    await startCommand(["plain-1"], ctxFor());
+    stub.row({ id: "long-1", lane: "ready" });
+    await startCommand(["long-1"], ctxFor({ leaseMinutes: 1440 }));
+    await addCommand(["new-1", "New", "--start"], ctxFor({ leaseMinutes: 1440 }));
+    await addCommand(["new-2", "Queued"], ctxFor({ leaseMinutes: 1440 }));
+    const bodies = stub.writes().map((w) => [w.url, w.body?.lease_minutes]);
+    expect(bodies).toEqual([
+      ["/api/tasks/plain-1/claim", undefined],
+      ["/api/tasks/long-1/claim", 1440],
+      ["/api/tasks", 1440],
+      ["/api/tasks", undefined],
+    ]);
+  });
+
+  it("renews this session's own lease through the heartbeat route", async () => {
+    stub.row({ id: "work-1", lane: "ready" });
+    await startCommand(["work-1"], ctxFor());
+    const out = await renewCommand(
+      ["work-1"],
+      ctxFor({ claim: "gen-1", leaseMinutes: 1440 }),
+    );
+    expect(out).toContain(
+      "ok: renew work-1 -> lease until 2026-12-11T12:00:00.000Z",
+    );
+    // The generation is printed once, at start, and never again.
+    expect(out).not.toContain("gen-1");
+    const beat = stub.writes().at(-1);
+    expect(beat?.url).toBe("/api/tasks/work-1/heartbeat");
+    expect(beat?.body).toEqual({ generation: "gen-1", lease_minutes: 1440 });
+    const json = JSON.parse(
+      await renewCommand(["work-1", "--json"], ctxFor({ claim: "gen-1" })),
+    );
+    expect(json).toMatchObject({ ok: true, action: "renew" });
+    expect(json.task.meta.claim.generation).toBeUndefined();
+    expect(json.task.meta.claim.session_ref).toBeUndefined();
+    expect(stub.writes().at(-1)?.body).toEqual({ generation: "gen-1" });
+  });
+
+  it("refuses a renew with no generation, or a lapsed or stale one", async () => {
+    stub.row({ id: "work-1", lane: "ready" });
+    await startCommand(["work-1"], ctxFor());
+    const writes = stub.writes().length;
+    await expect(renewCommand(["work-1"], ctxFor())).rejects.toMatchObject({
+      code: "VALIDATION_ERROR",
+    });
+    expect(stub.writes().length).toBe(writes);
+    await expect(
+      renewCommand(["work-1"], ctxFor({ claim: "gen-old" })),
+    ).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: expect.stringContaining("claim_generation_mismatch"),
+    });
+    (stub.claims.get("work-1") as StubClaim).lease_expires_at =
+      "2026-12-10T11:00:00.000Z";
+    await expect(
+      renewCommand(["work-1"], ctxFor({ claim: "gen-1" })),
+    ).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: expect.stringContaining("lease_expired"),
+    });
   });
 
   it("keeps the generation when the server fails right after the claim", async () => {
@@ -1880,6 +1967,26 @@ describe("fleet-tasks errors and wiring", () => {
     expect(stub.requests[0].headers["x-fleet-session"]).toBe("claude:abc");
     expect(stub.requests[0].headers["x-fleet-harness"]).toBe("claude");
     expect(stub.requests[0].headers["x-fleet-host"]).toBe("fafnir");
+  });
+
+  it("reads the lease length from the environment, and refuses one the server would change", async () => {
+    stub.row({ id: "work-1", lane: "ready" });
+    const env = (minutes: string) =>
+      resolveTasksContext({
+        backend: "fleet-tasks",
+        cwd: "/nonexistent",
+        home: "/nonexistent",
+        env: {
+          TASKS_AXI_FLEET_TASKS_URL: stub.url,
+          TASKS_AXI_FLEET_TASKS_LEASE_MINUTES: minutes,
+        },
+      });
+    await startCommand(["work-1"], env(" 1440 "));
+    expect(stub.writes().at(-1)?.body).toEqual({ lease_minutes: 1440 });
+    expect(() => env("")).not.toThrow();
+    for (const bad of ["4", "1441", "90.5", "1e3", "day"]) {
+      expect(() => env(bad)).toThrow(/5 to 1440 whole minutes/);
+    }
   });
 
   it("sends the tasks-axi harness and no session or host by default", async () => {

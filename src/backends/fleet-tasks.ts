@@ -45,8 +45,9 @@ import { deriveLinks } from "./markdown-grammar.js";
  * The lane and the other Fleet Tasks columns ride in `meta`, verbatim.
  *
  * Writes use only the routes the API exposes: create, claim (start), done,
- * release (in flight back to queued), add-dependency, the row edit (POST
- * /api/tasks/:id/edit) behind `update`, and the lane move behind `hold` and
+ * heartbeat (renew: extend this session's own lease, named by its claim
+ * generation), release (in flight back to queued), add-dependency, the row
+ * edit (POST /api/tasks/:id/edit) behind `update`, and the lane move behind `hold` and
  * `unhold`. The server's role decides which of them a token may use: the
  * edit and the lane move need a role above operator. A captain call's hold
  * changes only through its answer route, which needs his words, so `hold`
@@ -83,6 +84,12 @@ export interface FleetTasksStoreOptions {
    * of a claimed row need it; reads never return it.
    */
   claim?: string;
+  /**
+   * Lease length in minutes that `start` asks for and `renew` extends to
+   * (the server clamps it to 5..1440; its default is 60). Omit for the
+   * server's default.
+   */
+  leaseMinutes?: number;
   timeoutMs?: number;
   /** Local YYYY-MM-DD for date-gated holds (tests pin it). */
   today?: () => string;
@@ -316,6 +323,28 @@ function stateOf(
   return "queued";
 }
 
+/** The server's lease bounds, in minutes. */
+export const FLEET_TASKS_LEASE_MIN = 5;
+export const FLEET_TASKS_LEASE_MAX = 1440;
+
+/** A whole number of lease minutes the server accepts as given, else an error. */
+export function validLeaseMinutes(value: number): number {
+  if (
+    !Number.isInteger(value) ||
+    value < FLEET_TASKS_LEASE_MIN ||
+    value > FLEET_TASKS_LEASE_MAX
+  ) {
+    throw new AxiError(
+      `A Fleet Tasks lease is ${FLEET_TASKS_LEASE_MIN} to ${FLEET_TASKS_LEASE_MAX} whole minutes, not ${value}`,
+      "VALIDATION_ERROR",
+      [
+        `Set TASKS_AXI_FLEET_TASKS_LEASE_MINUTES to a whole number from ${FLEET_TASKS_LEASE_MIN} to ${FLEET_TASKS_LEASE_MAX}, or unset it`,
+      ],
+    );
+  }
+  return value;
+}
+
 /** Map one Fleet Tasks row (with its claim and edges) onto a tasks-axi Task. */
 export function rowToTask(
   row: FtRow,
@@ -544,6 +573,7 @@ export class FleetTasksStore implements Store {
   private readonly harness: string;
   private readonly host?: string;
   private readonly claimGeneration?: string;
+  private readonly leaseMinutes?: number;
   private readonly timeoutMs: number;
   private readonly today: () => string;
   private readonly now: () => number;
@@ -573,6 +603,9 @@ export class FleetTasksStore implements Store {
     this.harness = options.harness || "tasks-axi";
     if (options.host) this.host = options.host;
     if (options.claim) this.claimGeneration = options.claim;
+    if (options.leaseMinutes !== undefined) {
+      this.leaseMinutes = validLeaseMinutes(options.leaseMinutes);
+    }
     this.timeoutMs = options.timeoutMs ?? DEFAULT_FLEET_TASKS_TIMEOUT_MS;
     this.today = options.today ?? currentLocalDate;
     this.now = options.now ?? Date.now;
@@ -831,7 +864,7 @@ export class FleetTasksStore implements Store {
       task: FtRow;
       claim?: FtClaim | null;
       deduped?: boolean;
-    }>("POST", "/api/tasks", taskInputToRow(input));
+    }>("POST", "/api/tasks", this.createBody(input));
     if (body.deduped && body.task.id !== input.id) {
       throw new AxiError(
         `Fleet Tasks folded "${input.id}" into open task "${body.task.id}" by dedupe_key`,
@@ -1095,7 +1128,7 @@ export class FleetTasksStore implements Store {
       const body = await this.request<{ task: FtRow; claim: FtClaim }>(
         "POST",
         this.taskPath(id, "claim"),
-        {},
+        this.withLease({}),
       );
       // Build the result from the claim response itself: its generation is
       // shown only once, so a failed re-read must not lose it.
@@ -1137,6 +1170,47 @@ export class FleetTasksStore implements Store {
     if (opts.note) payload.reason = opts.note;
     await this.request("POST", this.taskPath(id, "release"), payload);
     return this.toTask(await this.requireShow(id));
+  }
+
+  /**
+   * Extend this session's own claim through POST /api/tasks/:id/heartbeat,
+   * named by the generation `start` printed (TASKS_AXI_FLEET_TASKS_CLAIM), to
+   * the configured lease length from now. The server refuses an expired,
+   * released or reaped claim and another holder's (CONFLICT or FORBIDDEN), so
+   * a lapsed lease is never silently renewed into a second owner.
+   */
+  async renew(id: string): Promise<Task> {
+    if (!this.claimGeneration) {
+      throw new AxiError(
+        `renew ${id} needs the claim generation start printed`,
+        "VALIDATION_ERROR",
+        [
+          "Set TASKS_AXI_FLEET_TASKS_CLAIM to the generation from `tasks-axi start`",
+        ],
+      );
+    }
+    const body = await this.request<{ claim: FtClaim }>(
+      "POST",
+      this.taskPath(id, "heartbeat"),
+      this.withLease({ generation: this.claimGeneration }),
+    );
+    // The caller already holds the generation; print it only once, at start.
+    const claim: FtClaim = { ...body.claim };
+    delete claim.generation;
+    delete claim.session_ref;
+    return this.toTask(await this.requireShow(id), claim);
+  }
+
+  /** The create body; a row created in flight asks for the lease length. */
+  private createBody(input: TaskInput): Record<string, unknown> {
+    const row = taskInputToRow(input);
+    return row.start_active === true ? this.withLease(row) : row;
+  }
+
+  /** A claim, start-active create or heartbeat body, with the lease length. */
+  private withLease(payload: Record<string, unknown>): Record<string, unknown> {
+    if (this.leaseMinutes === undefined) return payload;
+    return { ...payload, lease_minutes: this.leaseMinutes };
   }
 
   private async postDep(id: string, dep: Dep): Promise<void> {

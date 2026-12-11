@@ -57,6 +57,16 @@ flags:
 examples:
   tasks-axi start firstmate-treehouse-lease-adopt`;
 
+export const RENEW_HELP = `usage: tasks-axi renew <id>
+Extend this session's own claim lease on an in-flight task (fleet-tasks).
+Needs TASKS_AXI_FLEET_TASKS_CLAIM, the generation start printed; the lease
+runs TASKS_AXI_FLEET_TASKS_LEASE_MINUTES from now (else the server's default).
+An expired, released or reaped claim, or another holder's, is refused.
+flags:
+  --json   print the resulting task as a JSON object
+examples:
+  TASKS_AXI_FLEET_TASKS_CLAIM=<generation> tasks-axi renew fm-x --backend fleet-tasks`;
+
 export const DONE_HELP = `usage: tasks-axi done <id> [flags]
 aliases: close
 Re-running on an already Done task backfills links/notes without changing the close date.
@@ -166,6 +176,41 @@ export async function startCommand(
       claim: claimGeneration(task),
       globals: context?.suggestionGlobals,
     }),
+  });
+}
+
+export async function renewCommand(
+  rawArgs: string[],
+  context?: TasksContext,
+): Promise<string> {
+  const { store } = requireCtx(context);
+  const args = [...rawArgs];
+  const json = takeBoolFlag(args, "--json");
+  const positionals = requirePositionals(args, 1, 1, RENEW_HELP.split("\n")[0]);
+  const id = requireId(positionals[0], "id");
+  if (!store.renew) {
+    throw unsupported(
+      "renewing a claim lease (this backend keeps no leases)",
+      store.capabilities().backend,
+    );
+  }
+  const task = await store.renew(id);
+  const claim = task.meta?.claim as { lease_expires_at?: unknown } | undefined;
+  const until =
+    typeof claim?.lease_expires_at === "string" &&
+    /^[0-9T:.Z+-]{1,40}$/.test(claim.lease_expires_at)
+      ? ` until ${claim.lease_expires_at}`
+      : "";
+  return renderMutation({
+    json,
+    confirm: `renew ${id} -> lease${until}`,
+    already: false,
+    jsonPayload: {
+      ok: true,
+      action: "renew",
+      task: taskToJson(task, await listAfterWrite(store, task)),
+    },
+    suggestions: [],
   });
 }
 

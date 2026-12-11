@@ -7,6 +7,7 @@ import {
   holdCommand,
   mvCommand,
   readyCommand,
+  renewCommand,
   reopenCommand,
   startCommand,
   unblockCommand,
@@ -38,6 +39,22 @@ describe("state commands", () => {
     } finally {
       b.cleanup();
       target.cleanup();
+    }
+  });
+
+  it("refuses renew on markdown, which keeps no leases, before any write", async () => {
+    const b = makeBacklog();
+    try {
+      const before = b.read();
+      await expect(renewCommand(["cert-cleanup"], b.ctx)).rejects.toMatchObject(
+        {
+          code: "UNSUPPORTED",
+          message: expect.stringContaining("renewing a claim lease"),
+        },
+      );
+      expect(b.read()).toBe(before);
+    } finally {
+      b.cleanup();
     }
   });
 
