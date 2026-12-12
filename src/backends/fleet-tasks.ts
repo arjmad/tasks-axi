@@ -698,7 +698,7 @@ export class FleetTasksStore implements Store {
     const current = await this.requireShow(id);
     // A retried relay whose answer the store already took is a no-op.
     if (answerApplied(current.task, answer)) {
-      return { task: this.toTask(current), already: true };
+      return { task: await this.receipt(current), already: true };
     }
     if (CLOSED_LANES.has(current.task.lane)) {
       throw new AxiError(
@@ -732,7 +732,7 @@ export class FleetTasksStore implements Store {
     this.expectedHome(payload);
     await this.request("POST", this.taskPath(id, "answer"), payload);
     return {
-      task: this.toTask(await this.requireShow(id, true)),
+      task: await this.receipt(await this.requireShow(id, true)),
       already: false,
     };
   }
@@ -917,8 +917,20 @@ export class FleetTasksStore implements Store {
 
   async get(id: string, opts: GetOptions = {}): Promise<Task | null> {
     const shown = await this.show(id);
-    if (!shown || (!opts.anyHome && !this.holds(shown.task))) return null;
-    const task = this.toTask(shown);
+    if (!shown) return null;
+    // An any-home read is a lookup (a blocker check, a minted id, which home
+    // holds a row), so it does not read its own blockers' state.
+    if (opts.anyHome) return this.toTask(shown);
+    if (!this.holds(shown.task)) return null;
+    return this.receipt(shown);
+  }
+
+  /**
+   * A row this home read or wrote, as a task: scoped, each blocker is read by
+   * id, since the home's list may lack it (markOpenBlockers).
+   */
+  private async receipt(shown: FtShow, claim?: FtClaim | null): Promise<Task> {
+    const task = this.toTask(shown, claim);
     if (this.home !== undefined) await this.markOpenBlockers(task);
     return task;
   }
@@ -984,12 +996,18 @@ export class FleetTasksStore implements Store {
         const claimed = body.claim?.generation
           ? ` (claim ${body.claim.generation})`
           : "";
+        // A row filed into another home is linked from that home.
+        const rowHome = body.task.home ?? MAIN_HOME;
+        const scope =
+          this.home !== undefined && rowHome !== this.home
+            ? `TASKS_AXI_FLEET_TASKS_HOME=${rowHome} `
+            : "";
         throw new AxiError(
           `Created "${input.id}"${claimed} but could not link ${missing.join(", ")}: ${cause}`,
           "CONFLICT",
           missing.map(
             (m) =>
-              `Run \`tasks-axi block ${input.id} --by ${m} --backend ${FLEET_TASKS_BACKEND}\``,
+              `Run \`${scope}tasks-axi block ${input.id} --by ${m} --backend ${FLEET_TASKS_BACKEND}\``,
           ),
         );
       }
@@ -1011,7 +1029,7 @@ export class FleetTasksStore implements Store {
         })),
       };
     }
-    return this.toTask(shown, body.claim ?? shown.claim ?? null);
+    return this.receipt(shown, body.claim ?? shown.claim ?? null);
   }
 
   async update(id: string, patch: TaskPatch): Promise<TaskUpdateResult> {
@@ -1156,7 +1174,7 @@ export class FleetTasksStore implements Store {
     }
     if (changed.size === 0) return { task, changed: [] };
     return {
-      task: this.toTask(await this.requireShow(id, true)),
+      task: await this.receipt(await this.requireShow(id, true)),
       changed: [...changed],
     };
   }
@@ -1248,7 +1266,7 @@ export class FleetTasksStore implements Store {
       const ownLease =
         to !== "in_flight" ||
         (this.actor !== undefined && current.claim?.claimed_by === this.actor);
-      if (ownLease) return this.toTask(current);
+      if (ownLease) return this.receipt(current);
     }
 
     if (to === "in_flight") {
@@ -1259,7 +1277,7 @@ export class FleetTasksStore implements Store {
       );
       // Build the result from the claim response itself: its generation is
       // shown only once, so a failed re-read must not lose it.
-      return this.toTask({ ...current, task: body.task }, body.claim);
+      return this.receipt({ ...current, task: body.task }, body.claim);
     }
 
     if (to === "done") {
@@ -1283,7 +1301,7 @@ export class FleetTasksStore implements Store {
       if (this.claimGeneration) payload.generation = this.claimGeneration;
       this.expectedHome(payload);
       await this.request("POST", this.taskPath(id, "done"), payload);
-      return this.toTask(await this.requireShow(id, true));
+      return this.receipt(await this.requireShow(id, true));
     }
 
     // to === "queued"
@@ -1297,7 +1315,7 @@ export class FleetTasksStore implements Store {
     if (this.claimGeneration) payload.generation = this.claimGeneration;
     if (opts.note) payload.reason = opts.note;
     await this.request("POST", this.taskPath(id, "release"), payload);
-    return this.toTask(await this.requireShow(id, true));
+    return this.receipt(await this.requireShow(id, true));
   }
 
   /**
@@ -1340,6 +1358,19 @@ export class FleetTasksStore implements Store {
     const row = taskInputToRow(input);
     const home = this.homeParam();
     if (home && row.home === undefined) row.home = home;
+    // A home holds claims only on its own rows, so it never renews, closes or
+    // releases another home's work by a generation it kept.
+    if (
+      home &&
+      row.start_active === true &&
+      (storedHome(row.home) ?? MAIN_HOME) !== home
+    ) {
+      throw new AxiError(
+        `A row filed into home ${String(storedHome(row.home) ?? MAIN_HOME)} cannot be started from home ${home}`,
+        "VALIDATION_ERROR",
+        ["File it without --start; the home that holds it starts it"],
+      );
+    }
     return row.start_active === true ? this.withLease(row) : row;
   }
 

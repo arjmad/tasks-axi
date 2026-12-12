@@ -2287,8 +2287,37 @@ describe("fleet-tasks homes", () => {
     expect(stub.deps).toContainEqual(
       expect.objectContaining({ task_id: "main-1", depends_on_id: "mate-1" }),
     );
-    await addCommand(["main-3", "blocked", "--blocked-by", "mate-1"], main);
-    expect(stub.rows.get("main-3")).toBeDefined();
+    // The add's receipt reads that blocker by id, as show does.
+    const filed = JSON.parse(
+      await addCommand(
+        ["main-3", "blocked", "--blocked-by", "mate-1", "--json"],
+        main,
+      ),
+    );
+    expect(filed.task.blocked).toBe(true);
+    expect(filed.task.blocked_by).toEqual(["mate-1"]);
+    // A filing into another home is retried there, cannot take an id another
+    // home holds, and cannot be started from here, so no home keeps a claim
+    // on another home's row.
+    await addCommand(["far-1", "Far", "--meta", "home=secondmate"], main);
+    const again = JSON.parse(
+      await addCommand(
+        ["far-1", "Far", "--meta", "home=secondmate", "--json"],
+        main,
+      ),
+    );
+    expect(again.already).toBe(true);
+    await expect(
+      addCommand(["far-1", "Far", "--meta", "home=main"], main),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    stub.requests.length = 0;
+    await expect(
+      addCommand(
+        ["far-2", "Far", "--start", "--meta", "home=secondmate"],
+        main,
+      ),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    expect(stub.requests.filter((r) => r.method === "POST")).toEqual([]);
     // A store has one id space: an id another home holds is not minted again.
     const mint = async (ctx: TasksContext) =>
       JSON.parse(await addCommand(["Pick a host", "--mint", "--json"], ctx))

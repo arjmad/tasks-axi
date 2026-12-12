@@ -173,6 +173,11 @@ function parseDeps(args: string[]): Dep[] {
   }));
 }
 
+/** A task's `home` as a name: none (or blank) is the main home. */
+function homeName(home: unknown): string {
+  return typeof home === "string" && home.trim() !== "" ? home.trim() : "main";
+}
+
 async function requireExistingBlockers(
   store: Store,
   deps: Dep[],
@@ -367,7 +372,20 @@ export async function addCommand(
   const links = parseLinks(pr, report);
 
   if (!mint) {
-    const existing = await store.get(id);
+    // A row filed into another home (`--meta home=`) is read there on a
+    // retry; an id another home holds is no retry of this filing.
+    const target = typeof meta?.home === "string" ? meta.home : undefined;
+    const existing = await store.get(id, { anyHome: target !== undefined });
+    if (
+      existing &&
+      target !== undefined &&
+      homeName(existing.meta?.home) !== homeName(target)
+    ) {
+      throw new AxiError(
+        `Task "${id}" already exists in home ${homeName(existing.meta?.home)}, not ${homeName(target)}`,
+        "CONFLICT",
+      );
+    }
     if (existing) {
       const all = (await store.list({})).items;
       return renderMutation({
