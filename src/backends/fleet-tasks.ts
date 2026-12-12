@@ -928,10 +928,7 @@ export class FleetTasksStore implements Store {
   async get(id: string, opts: GetOptions = {}): Promise<Task | null> {
     const shown = await this.show(id);
     if (!shown) return null;
-    // An any-home read is a lookup (a blocker check, a minted id, which home
-    // holds a row), so it does not read its own blockers' state.
-    if (opts.anyHome) return this.toTask(shown);
-    if (!this.holds(shown.task)) return null;
+    if (!opts.anyHome && !this.holds(shown.task)) return null;
     return this.receipt(shown);
   }
 
@@ -948,12 +945,20 @@ export class FleetTasksStore implements Store {
   /**
    * A home-scoped list omits other homes' rows, and a shown row's deps carry
    * no blocker state, so each blocker is read by id: an open one is marked
-   * `open` and still blocks this row wherever it lives.
+   * `open` and still blocks this row wherever it lives. A blocker that cannot
+   * be read counts as open, so a write's receipt (a claim's one-time
+   * generation among it) is never lost to a failed blocker read.
    */
   private async markOpenBlockers(task: Task): Promise<void> {
     for (const dep of task.deps) {
       if (dep.type !== "blocked-by") continue;
-      const blocker = await this.show(dep.id);
+      let blocker: FtShow | null;
+      try {
+        blocker = await this.show(dep.id);
+      } catch {
+        dep.open = true;
+        continue;
+      }
       if (blocker && !CLOSED_LANES.has(blocker.task.lane)) dep.open = true;
     }
   }
@@ -1051,7 +1056,29 @@ export class FleetTasksStore implements Store {
     const task = this.toTask(current);
     // A retried `done --pr/--report/--note` on a closed row is checked against
     // the close proof Fleet Tasks stored, so it stays idempotent.
-    if (patchIsSatisfied(row, patch)) return { task, changed: [] };
+    if (patchIsSatisfied(row, patch)) {
+      return { task: await this.receipt(current), changed: [] };
+    }
+    // A live claim is its holder's, and that holder's home could no longer
+    // close or release the row once it moves, so a claimed row changes home
+    // only after its claim is released.
+    const home = patch.meta?.home;
+    const claim = current.claim;
+    if (
+      home !== undefined &&
+      canonicalJson(storedHome(home)) !== canonicalJson(row.home ?? null) &&
+      claim &&
+      !(
+        claim.lease_expires_at &&
+        Date.parse(claim.lease_expires_at) <= this.now()
+      )
+    ) {
+      throw new AxiError(
+        `Task "${id}" is claimed by ${claim.claimed_by}, so it cannot move to another home`,
+        "CONFLICT",
+        [`Its holder releases it first: \`tasks-axi reopen ${id}\``],
+      );
+    }
     if (
       CLOSED_LANES.has(row.lane) &&
       patch.captainWords !== undefined &&
@@ -1185,7 +1212,9 @@ export class FleetTasksStore implements Store {
     if (Object.keys(edit).length > 0) {
       await this.request("POST", this.taskPath(id, "edit"), edit);
     }
-    if (changed.size === 0) return { task, changed: [] };
+    if (changed.size === 0) {
+      return { task: await this.receipt(current), changed: [] };
+    }
     return {
       task: await this.receipt(await this.requireShow(id, true)),
       changed: [...changed],

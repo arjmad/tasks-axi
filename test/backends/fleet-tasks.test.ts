@@ -107,6 +107,8 @@ class StubFleetTasks {
   stallBody = false;
   /** Fail every POST /deps with a 500 while set. */
   failDeps = false;
+  /** Fail a GET of each of these ids with a 500 (one row's read falls over). */
+  failGetIds = new Set<string>();
   /** The caller's role: an operator may not edit rows or move lanes. */
   role: "operator" | "superuser" = "operator";
   private server!: Server;
@@ -208,6 +210,12 @@ class StubFleetTasks {
       .split("/")
       .filter(Boolean)
       .map(decodeURIComponent);
+    if (
+      req.method === "GET" &&
+      parts.length === 3 &&
+      this.failGetIds.has(parts[2]!)
+    )
+      return fail(500, "boom", "down");
     if (parts[0] !== "api" || parts[1] !== "tasks")
       return fail(404, "nope", "no route");
     // Like Express, the static ready-list route matches the raw path only.
@@ -2429,6 +2437,86 @@ describe("fleet-tasks homes", () => {
     // Once the blocker closes, the work is ready again.
     stub.rows.get("blocker")!.lane = "done";
     expect(await readyCommand([], homeCtx("main"))).toContain("work");
+  });
+
+  it("reads another home's open blocker the same way on an any-home read and a no-op update", async () => {
+    stub.row({ id: "work", lane: "ready" });
+    stub.row({ id: "blocker", lane: "ready", home: "secondmate" });
+    stub.deps.push({
+      task_id: "work",
+      depends_on_id: "blocker",
+      rel_type: "blocks",
+    });
+    stub.role = "superuser";
+    const anyHome = JSON.parse(
+      await showCommand(
+        ["work", "--json", "--any-home"],
+        homeCtx("secondmate"),
+      ),
+    );
+    expect(anyHome.task.blocked).toBe(true);
+    await updateCommand(["work", "--title", "Work", "--json"], homeCtx("main"));
+    const again = JSON.parse(
+      await updateCommand(
+        ["work", "--title", "Work", "--json"],
+        homeCtx("main"),
+      ),
+    );
+    expect(again.already).toBe(true);
+    expect(again.task.blocked).toBe(true);
+  });
+
+  it("keeps a claim's generation when a blocker read fails after the claim", async () => {
+    stub.row({ id: "gated", lane: "ready" });
+    stub.row({ id: "gate", lane: "done" });
+    stub.deps.push({
+      task_id: "gated",
+      depends_on_id: "gate",
+      rel_type: "blocks",
+    });
+    stub.failGetIds.add("gate");
+    const out = await startCommand(["gated"], homeCtx("main"));
+    // homeCtx runs on the real clock, so the stub's lease reads lapsed; the
+    // generation is what must not be lost
+    expect(out).toContain("ok: start gated -> ");
+    expect(out).toContain("(claim gen-");
+  });
+
+  it("refuses to hand off a row under a live claim, before any edit", async () => {
+    seed();
+    stub.role = "superuser";
+    stub.rows.get("main-1")!.lane = "active";
+    stub.claims.set("main-1", {
+      task_id: "main-1",
+      claimed_by: "worker",
+      generation: "gen-live",
+      lease_expires_at: "2999-01-01T00:00:00.000Z",
+    });
+    const before = stub.requests.length;
+    await expect(
+      updateCommand(["main-1", "--meta", "home=secondmate"], homeCtx("main")),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(
+      stub.requests
+        .slice(before)
+        .filter((r) => r.method === "POST" && r.url.endsWith("/edit")),
+    ).toEqual([]);
+  });
+
+  it("names no follow-up the caller's home cannot run after filing or handing a row elsewhere", async () => {
+    seed();
+    stub.role = "superuser";
+    const filed = await addCommand(
+      ["far-1", "Far work", "--meta", "home=secondmate"],
+      homeCtx("main"),
+    );
+    expect(filed).not.toMatch(/tasks-axi (start|show) far-1/);
+    expect(filed).not.toContain("--full");
+    const moved = await updateCommand(
+      ["main-1", "--meta", "home=secondmate"],
+      homeCtx("main"),
+    );
+    expect(moved).not.toContain("show main-1 --full");
   });
 
   it("blocks its own row by another home's blocker, with a receipt", async () => {

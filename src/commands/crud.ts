@@ -398,14 +398,16 @@ export async function addCommand(
           already: true,
           task: taskToJson(existing, all),
         },
+        // a row filed into another home is read there, so no hint names
+        // a follow-up this home could run
         detail: renderTaskDetail(
           existing,
           all,
           false,
-          showFullTextHint(existing),
+          target === undefined ? showFullTextHint(existing) : undefined,
         ),
         suggestions:
-          existing.kind === "public-followup"
+          existing.kind === "public-followup" || target !== undefined
             ? []
             : getSuggestions({
                 action: "add",
@@ -434,19 +436,28 @@ export async function addCommand(
 
   const task = await store.create(input);
   const all = await listAfterWrite(store, task);
+  // a row filed into a named home is that home's to start and show
+  const elsewhere = typeof meta?.home === "string";
   return renderMutation({
     json,
     confirm: `added ${id}${addAttrs(task)} -> ${stateLabel(task.state)}${claimNote(task)}`,
     jsonPayload: { ok: true, action: "add", task: taskToJson(task, all) },
-    detail: renderTaskDetail(task, all, false, showFullTextHint(task)),
-    suggestions: getSuggestions({
-      action: "add",
-      id,
-      state: task.state,
-      held: isHoldActive(task),
-      claim: claimGeneration(task),
-      globals: context?.suggestionGlobals,
-    }),
+    detail: renderTaskDetail(
+      task,
+      all,
+      false,
+      elsewhere ? undefined : showFullTextHint(task),
+    ),
+    suggestions: elsewhere
+      ? []
+      : getSuggestions({
+          action: "add",
+          id,
+          state: task.state,
+          held: isHoldActive(task),
+          claim: claimGeneration(task),
+          globals: context?.suggestionGlobals,
+        }),
   });
 }
 
@@ -671,6 +682,9 @@ export async function updateCommand(
   const task = result.task;
   const changed = orderUpdateChanges(result.changed);
   const already = changed.length === 0;
+  // a row handed to another home is read there, so no hint names a
+  // follow-up this home could run
+  const moved = !already && meta?.home !== undefined;
   const all = (await store.list({})).items;
   return renderMutation({
     json,
@@ -685,12 +699,19 @@ export async function updateCommand(
       changed,
       task: taskToJson(task, all),
     },
-    detail: renderTaskDetail(task, all, false, showFullTextHint(task)),
-    suggestions: getSuggestions({
-      action: "update",
-      id,
-      globals: context?.suggestionGlobals,
-    }),
+    detail: renderTaskDetail(
+      task,
+      all,
+      false,
+      moved ? undefined : showFullTextHint(task),
+    ),
+    suggestions: moved
+      ? []
+      : getSuggestions({
+          action: "update",
+          id,
+          globals: context?.suggestionGlobals,
+        }),
   });
 }
 
