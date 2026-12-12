@@ -21,6 +21,7 @@ import { PR_URL_EXPECTED } from "../pr-url.js";
 import type {
   Capabilities,
   CaptainAnswer,
+  CloseEvidence,
   GetOptions,
   Store,
 } from "../store.js";
@@ -294,6 +295,19 @@ function answerApplied(row: FtRow, answer: CaptainAnswer): boolean {
     return !CLOSED_LANES.has(row.lane) && !isCaptainRow(row);
   }
   return row.lane === "scheduled" && dateOf(row.wake_at) === answer.until;
+}
+
+/** Whether the row is already closed on <evidence>: done, with that kind and source. */
+function evidenceApplied(row: FtRow, evidence: CloseEvidence): boolean {
+  const recorded = row.proof_json?.evidence as
+    | { kind?: unknown; source?: unknown }
+    | null
+    | undefined;
+  return (
+    row.lane === "done" &&
+    recorded?.kind === evidence.kind &&
+    recorded?.source === evidence.source
+  );
 }
 
 function isCaptainRow(row: FtRow): boolean {
@@ -681,6 +695,7 @@ export class FleetTasksStore implements Store {
       createMeta: META_INPUTS,
       updateMeta: META_EDITS,
       answers: true,
+      evidenceCloses: true,
     };
   }
 
@@ -731,6 +746,45 @@ export class FleetTasksStore implements Store {
     }
     this.expectedHome(payload);
     await this.request("POST", this.taskPath(id, "answer"), payload);
+    return {
+      task: await this.receipt(await this.requireShow(id, true)),
+      already: false,
+    };
+  }
+
+  /**
+   * Close an open captain call on typed, recorded evidence through
+   * POST /api/tasks/:id/evidence-close, with no captain_words: the store's
+   * one close of a captain call that needs none (Arjun 2026-12-11). The
+   * evidence reads back as `meta.proof_json.evidence`. A retried close the
+   * store already took is a no-op.
+   */
+  async closeOnEvidence(
+    id: string,
+    evidence: CloseEvidence,
+  ): Promise<{ task: Task; already: boolean }> {
+    const current = await this.requireShow(id);
+    if (evidenceApplied(current.task, evidence)) {
+      return { task: await this.receipt(current), already: true };
+    }
+    if (CLOSED_LANES.has(current.task.lane)) {
+      throw new AxiError(
+        `Task "${id}" is already ${current.task.lane}`,
+        "CONFLICT",
+      );
+    }
+    if (!isCaptainRow(current.task) || current.task.kind === "idea") {
+      throw new AxiError(
+        `Task "${id}" is not an open captain call`,
+        "VALIDATION_ERROR",
+        [`Close it with \`tasks-axi done ${id}\``],
+      );
+    }
+    const payload: Record<string, unknown> = {
+      evidence: { kind: evidence.kind, source: evidence.source },
+    };
+    this.expectedHome(payload);
+    await this.request("POST", this.taskPath(id, "evidence-close"), payload);
     return {
       task: await this.receipt(await this.requireShow(id, true)),
       already: false,
@@ -1325,10 +1379,11 @@ export class FleetTasksStore implements Store {
     if (to === "done") {
       if (isCaptainRow(current.task)) {
         throw new AxiError(
-          `Task "${id}" is a captain call; it closes only through his answer, with his words`,
+          `Task "${id}" is a captain call; it closes only through his answer, with his words, or on recorded evidence`,
           "UNSUPPORTED",
           [
             `Relay his answer with \`tasks-axi answer ${id} --words-file <his words> --decision <text>\``,
+            `Or, when a record already settled it, \`tasks-axi evidence-close ${id} --evidence <recorded-answer|mate-answer|pr-merged> --source <where>\``,
           ],
         );
       }

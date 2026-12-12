@@ -14,6 +14,7 @@ import {
   unholdCommand,
 } from "../../src/commands/state.js";
 import { listCommand } from "../../src/commands/crud.js";
+import { evidenceCloseCommand } from "../../src/commands/answer.js";
 import { makeBacklog } from "../helpers.js";
 
 describe("state commands", () => {
@@ -52,6 +53,31 @@ describe("state commands", () => {
           message: expect.stringContaining("renewing a claim lease"),
         },
       );
+      expect(b.read()).toBe(before);
+    } finally {
+      b.cleanup();
+    }
+  });
+
+  it("refuses evidence-close on markdown, which closes a captain hold with done, before any write", async () => {
+    const b = makeBacklog();
+    try {
+      const before = b.read();
+      await expect(
+        evidenceCloseCommand(
+          [
+            "cert-cleanup",
+            "--evidence",
+            "pr-merged",
+            "--source",
+            "https://github.com/o/r/pull/1",
+          ],
+          b.ctx,
+        ),
+      ).rejects.toMatchObject({
+        code: "UNSUPPORTED",
+        message: expect.stringContaining("recorded evidence"),
+      });
       expect(b.read()).toBe(before);
     } finally {
       b.cleanup();
