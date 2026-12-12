@@ -23,7 +23,10 @@ import {
   showCommand,
   updateCommand,
 } from "../../src/commands/crud.js";
-import { answerCommand } from "../../src/commands/answer.js";
+import {
+  answerCommand,
+  evidenceCloseCommand,
+} from "../../src/commands/answer.js";
 import { publicFollowupCommand } from "../../src/commands/public-followup.js";
 import {
   blockCommand,
@@ -103,6 +106,10 @@ class StubFleetTasks {
   failGetsAfterClaim = false;
   /** Set failGets as soon as a create succeeds. */
   failGetsAfterCreate = false;
+  /** Set failGets as soon as an evidence close succeeds. */
+  failGetsAfterEvidenceClose = false;
+  /** Close the row on the request's own evidence, then answer 409, as when another run closed it first. */
+  evidenceCloseRace = false;
   /** Send headers and part of the body, then stall. */
   stallBody = false;
   /** Fail every POST /deps with a 500 while set. */
@@ -370,6 +377,41 @@ class StubFleetTasks {
         captain_decision: input.decision,
         captain_words: input.captain_words,
       };
+      return send(200, { task: row });
+    }
+    if (action === "evidence-close") {
+      // Apps' evidence close (policy.js assertCanCloseOnEvidence).
+      if (this.role !== "superuser") {
+        return fail(403, "captain_only", "captain or superuser authority");
+      }
+      if (["done", "dropped"].includes(row.lane)) {
+        return fail(409, "already_closed", `task ${row.id} is already ${row.lane}`);
+      }
+      if (!isStubCaptainRow(row) || row.kind === "idea") {
+        return fail(409, "not_captain_call", `task ${row.id} is not an open captain call`);
+      }
+      const evidence = (input.evidence ?? {}) as { kind?: unknown; source?: unknown };
+      if (
+        !["recorded-answer", "mate-answer", "pr-merged"].includes(
+          String(evidence.kind),
+        )
+      ) {
+        return fail(400, "invalid_evidence_kind", "unknown evidence kind");
+      }
+      const source = typeof evidence.source === "string" ? evidence.source.trim() : "";
+      if (!source) {
+        return fail(400, "evidence_source_required", "evidence.source required");
+      }
+      row.lane = "done";
+      row.closed_at = localNoon("2026-12-10");
+      row.proof_json = {
+        ...(row.proof_json ?? {}),
+        evidence: { kind: evidence.kind, source, recorded_by: "tester" },
+      };
+      if (this.evidenceCloseRace) {
+        return fail(409, "already_closed", `task ${row.id} is already done`);
+      }
+      if (this.failGetsAfterEvidenceClose) this.failGets = true;
       return send(200, { task: row });
     }
     if (action === "lane") {
@@ -2047,7 +2089,10 @@ describe("fleet-tasks captain answers", () => {
     stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
     await expect(doneCommand(["c-1"], ctxFor())).rejects.toMatchObject({
       code: "UNSUPPORTED",
-      suggestions: [expect.stringContaining("tasks-axi answer c-1")],
+      suggestions: [
+        expect.stringContaining("tasks-axi answer c-1"),
+        expect.stringContaining("tasks-axi evidence-close c-1"),
+      ],
     });
     await expect(unholdCommand(["c-1"], ctxFor())).rejects.toMatchObject({
       code: "UNSUPPORTED",
@@ -2063,9 +2108,152 @@ describe("fleet-tasks captain answers", () => {
     ]) {
       await expect(run()).rejects.toMatchObject({
         code: "UNSUPPORTED",
-        suggestions: [expect.stringContaining("tasks-axi answer c-1")],
+        suggestions: expect.arrayContaining([
+          expect.stringContaining("tasks-axi answer c-1"),
+        ]),
       });
     }
+    expect(stub.rows.get("c-1")?.lane).toBe("captain");
+  });
+});
+
+describe("fleet-tasks evidence closes", () => {
+  beforeEach(() => {
+    stub.role = "superuser";
+  });
+  const closes = () =>
+    stub.requests.filter((r) => r.url.endsWith("/evidence-close"));
+  const PR = "https://github.com/arjmad/apps/pull/7";
+
+  it("closes an open captain call on each evidence kind, with no words, and reads it back", async () => {
+    const cases = [
+      ["c-1", "recorded-answer", "reconcile request: board answer"],
+      ["c-2", "mate-answer", "secondmate sm1 call captain-hold-c-2-1"],
+      ["c-3", "pr-merged", PR],
+    ] as const;
+    for (const [id, kind, source] of cases) {
+      stub.row({ id, lane: "captain", kind: "captain", owner: "arjun" });
+      const out = JSON.parse(
+        await evidenceCloseCommand(
+          [id, "--evidence", kind, "--source", source, "--json"],
+          ctxFor(),
+        ),
+      ) as {
+        action: string;
+        evidence: { kind: string; source: string };
+        task: { state: string };
+      };
+      expect(out.action).toBe("evidence-close");
+      expect(out.evidence).toEqual({ kind, source });
+      expect(out.task.state).toBe("done");
+      const shown = JSON.parse(
+        await showCommand([id, "--json"], ctxFor()),
+      ) as { task: { meta: { proof_json: Record<string, unknown> } } };
+      expect(shown.task.meta.proof_json.evidence).toMatchObject({
+        kind,
+        source,
+      });
+      expect(shown.task.meta.proof_json.captain_words).toBeUndefined();
+    }
+    expect(closes().map((r) => r.body)).toEqual(
+      cases.map(([, kind, source]) => ({ evidence: { kind, source } })),
+    );
+  });
+
+  it("takes a retried close the store already took as done, and refuses other evidence on it", async () => {
+    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
+    const args = ["c-1", "--evidence", "pr-merged", "--source", PR];
+    expect(await evidenceCloseCommand(args, ctxFor())).toContain(
+      "-> closed on pr-merged",
+    );
+    expect(await evidenceCloseCommand(args, ctxFor())).toContain("already");
+    expect(closes()).toHaveLength(1);
+    await expect(
+      evidenceCloseCommand(
+        ["c-1", "--evidence", "recorded-answer", "--source", "x"],
+        ctxFor(),
+      ),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+  });
+
+  it("refuses an unknown kind, a missing or blank source, and a non-PR pr-merged source, before any request", async () => {
+    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
+    for (const args of [
+      ["c-1", "--evidence", "hunch", "--source", "chat"],
+      ["c-1", "--source", "chat"],
+      ["c-1", "--evidence", "pr-merged"],
+      ["c-1", "--evidence", "mate-answer", "--source", "   "],
+      ["c-1", "--evidence", "mate-answer", "--source", "a\nb"],
+      ["c-1", "--evidence", "pr-merged", "--source", `${PR}\n`],
+      ["c-1", "--evidence", "mate-answer", "--source", "x".repeat(1001)],
+      ["c-1", "--evidence", "pr-merged", "--source", "merged yesterday"],
+    ]) {
+      await expect(evidenceCloseCommand(args, ctxFor())).rejects.toMatchObject(
+        { code: "VALIDATION_ERROR" },
+      );
+    }
+    expect(stub.requests.filter((r) => r.method === "POST")).toEqual([]);
+    expect(stub.rows.get("c-1")?.lane).toBe("captain");
+  });
+
+  it("takes a close another run made first on the same evidence as already done", async () => {
+    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
+    stub.evidenceCloseRace = true;
+    const out = await evidenceCloseCommand(
+      ["c-1", "--evidence", "pr-merged", "--source", PR],
+      ctxFor(),
+    );
+    expect(out).toContain("already closed on pr-merged");
+  });
+
+  it("reports a close the store took even when the read after it fails", async () => {
+    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
+    stub.failGetsAfterEvidenceClose = true;
+    const store = ctxFor().store;
+    const { task, already } = await store.closeOnEvidence!("c-1", {
+      kind: "pr-merged",
+      source: PR,
+    });
+    expect(already).toBe(false);
+    expect(task.state).toBe("done");
+  });
+
+  it("names done --words-file, not a bare done, when the row is an idea", async () => {
+    stub.row({ id: "i-1", lane: "captain", kind: "idea", owner: "arjun" });
+    await expect(
+      evidenceCloseCommand(
+        ["i-1", "--evidence", "recorded-answer", "--source", "x"],
+        ctxFor(),
+      ),
+    ).rejects.toMatchObject({
+      suggestions: [expect.stringContaining("done i-1 --words-file")],
+    });
+  });
+
+  it("refuses a row that is not an open captain call, an idea, or a closed call", async () => {
+    stub.row({ id: "t-1" });
+    stub.row({ id: "i-1", lane: "captain", kind: "idea", owner: "arjun" });
+    stub.row({ id: "c-9", lane: "done", kind: "captain", owner: "arjun" });
+    const run = (id: string) =>
+      evidenceCloseCommand(
+        [id, "--evidence", "recorded-answer", "--source", "x"],
+        ctxFor(),
+      );
+    await expect(run("t-1")).rejects.toMatchObject({
+      code: "VALIDATION_ERROR",
+    });
+    await expect(run("i-1")).rejects.toMatchObject({
+      code: "VALIDATION_ERROR",
+    });
+    await expect(run("c-9")).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(closes()).toEqual([]);
+  });
+
+  it("keeps a plain close of a captain call refused", async () => {
+    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
+    await expect(doneCommand(["c-1"], ctxFor())).rejects.toMatchObject({
+      code: "UNSUPPORTED",
+    });
     expect(stub.rows.get("c-1")?.lane).toBe("captain");
   });
 });

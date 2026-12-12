@@ -344,6 +344,7 @@ export class MarkdownStore implements Store {
       createMeta: [],
       updateMeta: [],
       answers: false,
+      evidenceCloses: false,
     };
   }
 

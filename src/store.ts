@@ -51,6 +51,12 @@ export interface Capabilities {
    * through `done` and `unhold` instead, and refuses `--words-file`.
    */
   answers: boolean;
+  /**
+   * Can it close an open captain call on typed, recorded evidence instead of
+   * his words (`evidence-close`)? A backend without it closes a captain hold
+   * with `done`.
+   */
+  evidenceCloses: boolean;
 }
 
 /** How a captain call's answer leaves the row. */
@@ -65,6 +71,28 @@ export interface CaptainAnswer {
   action: CaptainAnswerAction;
   /** YYYY-MM-DD the deferred call comes back (`defer` only). */
   until?: string;
+}
+
+/**
+ * The kinds of recorded evidence that close an open captain call without his
+ * words: his answer already recorded elsewhere, a secondmate's settled answer
+ * to the call a row mirrors, and the merge of the PR the call waited on.
+ */
+export const EVIDENCE_KINDS = [
+  "recorded-answer",
+  "mate-answer",
+  "pr-merged",
+] as const;
+export type EvidenceKind = (typeof EVIDENCE_KINDS)[number];
+
+/** The longest evidence source Fleet Tasks keeps (its EVIDENCE_SOURCE_MAX). */
+export const EVIDENCE_SOURCE_MAX = 1000;
+
+/** Typed close evidence: its kind and where it is recorded. */
+export interface CloseEvidence {
+  kind: EvidenceKind;
+  /** Where the evidence is recorded: a URL, a record or a call key. */
+  source: string;
 }
 
 export interface PruneOptions {
@@ -131,6 +159,15 @@ export interface Store {
   answer?(
     id: string,
     answer: CaptainAnswer,
+  ): Promise<{ task: Task; already: boolean }>;
+  /**
+   * Close an open captain call on recorded evidence (capability-gated:
+   * `evidenceCloses`). `already` when the row is already closed on this
+   * evidence (a retried close).
+   */
+  closeOnEvidence?(
+    id: string,
+    evidence: CloseEvidence,
   ): Promise<{ task: Task; already: boolean }>;
   /**
    * Extend this session's own claim lease on an in-flight task (a backend

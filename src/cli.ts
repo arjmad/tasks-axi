@@ -45,7 +45,12 @@ import {
   renderCommand,
 } from "./commands/maintain.js";
 import { homeCommand } from "./commands/home.js";
-import { ANSWER_HELP, answerCommand } from "./commands/answer.js";
+import {
+  ANSWER_HELP,
+  EVIDENCE_CLOSE_HELP,
+  answerCommand,
+  evidenceCloseCommand,
+} from "./commands/answer.js";
 import {
   PUBLIC_FOLLOWUP_HELP,
   publicFollowupCommand,
@@ -66,8 +71,8 @@ type MainOptions = {
 };
 
 export const TOP_HELP = `usage: tasks-axi [command] [args] [flags]
-commands[21]:
-  (none)=dashboard, add, list, show, start, renew, done, reopen, update, rm, block, unblock, hold, unhold, answer, ready, public-followup, mv, prune, render, setup
+commands[22]:
+  (none)=dashboard, add, list, show, start, renew, done, reopen, update, rm, block, unblock, hold, unhold, answer, evidence-close, ready, public-followup, mv, prune, render, setup
 flags[4]:
   --backend <markdown|fleet-tasks> (after command), --file <path> (after command), --json (mutations, list, show: machine-readable result), --help, -v/-V/--version
 examples:
@@ -106,6 +111,7 @@ const COMMANDS: Record<string, CommandFn> = {
   hold: withContext(holdCommand),
   unhold: withContext(unholdCommand),
   answer: withContext(answerCommand),
+  "evidence-close": withContext(evidenceCloseCommand),
   ready: withContext(readyCommand),
   "public-followup": withContext(publicFollowupCommand),
   mv: withContext(mvCommand),
@@ -134,6 +140,7 @@ const COMMAND_HELP: Record<string, string> = {
   hold: HOLD_HELP,
   unhold: UNHOLD_HELP,
   answer: ANSWER_HELP,
+  "evidence-close": EVIDENCE_CLOSE_HELP,
   ready: READY_HELP,
   "public-followup": PUBLIC_FOLLOWUP_HELP,
   mv: MV_HELP,

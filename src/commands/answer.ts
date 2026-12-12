@@ -8,7 +8,13 @@ import { listAfterWrite, renderMutation, taskToJson } from "../confirm.js";
 import { readCaptainWords, readFlagFile } from "../captain-words.js";
 import { requireCtx, type TasksContext } from "../context.js";
 import { AxiError, notFound, unsupported } from "../errors.js";
-import type { CaptainAnswerAction } from "../store.js";
+import { isPrUrl, PR_URL_EXPECTED } from "../pr-url.js";
+import {
+  EVIDENCE_KINDS,
+  EVIDENCE_SOURCE_MAX,
+  type CaptainAnswerAction,
+  type EvidenceKind,
+} from "../store.js";
 import { parseDateFlag } from "./state.js";
 
 export const ANSWER_HELP = `usage: tasks-axi answer <id> --words-file <path> (--decision <text> | --decision-file <path>) [flags]
@@ -107,6 +113,109 @@ export async function answerCommand(
       ok: true,
       action: "answer",
       answer: action,
+      ...(already ? { already: true } : {}),
+      task: taskToJson(task, all),
+    },
+    suggestions: [],
+  });
+}
+
+export const EVIDENCE_CLOSE_HELP = `usage: tasks-axi evidence-close <id> --evidence <kind> --source <text> [--json]
+Close an open captain call on recorded evidence, without the captain's words.
+The evidence is the record that settled the call, never a summary of what he
+might say: his answer recorded elsewhere, a secondmate's settled answer to the
+call this row mirrors, or the merge of the PR the call waited on. Every other
+close of a captain call still needs his words, relayed with answer.
+The backend must record evidence closes (fleet-tasks); a markdown backlog
+closes a captain hold with done.
+flags:
+  --evidence <kind>   required: recorded-answer, mate-answer or pr-merged
+  --source <text>     required: where the evidence is recorded (a URL, a record
+                      or a call key); pr-merged takes the merged PR's URL
+  --json   print the resulting task as a JSON object
+examples:
+  tasks-axi evidence-close ft-1a2b3c4d --evidence pr-merged --source https://github.com/o/r/pull/42
+  tasks-axi evidence-close ft-1a2b3c4d --evidence mate-answer --source "secondmate sm1 call captain-hold-x-2"`;
+
+export async function evidenceCloseCommand(
+  rawArgs: string[],
+  context?: TasksContext,
+): Promise<string> {
+  const { store } = requireCtx(context);
+  const args = [...rawArgs];
+  const json = takeBoolFlag(args, "--json");
+  const kind = takeFlag(args, "--evidence");
+  const sourceFlag = takeFlag(args, "--source");
+  const positionals = requirePositionals(
+    args,
+    1,
+    1,
+    EVIDENCE_CLOSE_HELP.split("\n")[0],
+  );
+  const id = requireId(positionals[0], "id");
+
+  if (kind === undefined) {
+    throw new AxiError(
+      "evidence-close requires --evidence <kind>",
+      "VALIDATION_ERROR",
+      [`Name one of: ${EVIDENCE_KINDS.join(", ")}`],
+    );
+  }
+  if (!(EVIDENCE_KINDS as readonly string[]).includes(kind)) {
+    throw new AxiError(
+      `unknown evidence kind: ${kind}`,
+      "VALIDATION_ERROR",
+      [`Name one of: ${EVIDENCE_KINDS.join(", ")}`],
+    );
+  }
+  if (/[\r\n]/.test(sourceFlag ?? "")) {
+    throw new AxiError("--source must be one line", "VALIDATION_ERROR");
+  }
+  const source = (sourceFlag ?? "").trim();
+  if (source === "") {
+    throw new AxiError(
+      "evidence-close requires a non-empty --source",
+      "VALIDATION_ERROR",
+      ["Name where the evidence is recorded: a URL, a record or a call key"],
+    );
+  }
+  if (source.length > EVIDENCE_SOURCE_MAX) {
+    throw new AxiError(
+      `--source exceeds ${EVIDENCE_SOURCE_MAX} characters`,
+      "VALIDATION_ERROR",
+    );
+  }
+  if (kind === "pr-merged" && !isPrUrl(source)) {
+    throw new AxiError(
+      `pr-merged evidence needs the merged PR's URL as --source; ${PR_URL_EXPECTED}`,
+      "VALIDATION_ERROR",
+    );
+  }
+
+  if (!store.capabilities().evidenceCloses || !store.closeOnEvidence) {
+    throw unsupported(
+      "closing a captain call on recorded evidence (close the hold with done)",
+      store.capabilities().backend,
+    );
+  }
+  const current = await store.get(id);
+  if (!current) throw notFound(id, { globals: context?.suggestionGlobals });
+
+  const { task, already } = await store.closeOnEvidence(id, {
+    kind: kind as EvidenceKind,
+    source,
+  });
+  const all = await listAfterWrite(store, task);
+  return renderMutation({
+    json,
+    confirm: already
+      ? `evidence-close ${id} already closed on ${kind}`
+      : `evidence-close ${id} -> closed on ${kind}`,
+    already,
+    jsonPayload: {
+      ok: true,
+      action: "evidence-close",
+      evidence: { kind, source },
       ...(already ? { already: true } : {}),
       task: taskToJson(task, all),
     },
