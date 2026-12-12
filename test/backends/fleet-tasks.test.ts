@@ -2318,6 +2318,23 @@ describe("fleet-tasks homes", () => {
       ),
     ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
     expect(stub.requests.filter((r) => r.method === "POST")).toEqual([]);
+    // Every request names this home, so the server refuses a write to a row
+    // a handoff moved meanwhile; a link on a row filed into another home names
+    // that home.
+    stub.requests.length = 0;
+    await addCommand(
+      ["far-3", "Far", "--blocked-by", "main-1", "--meta", "home=secondmate"],
+      main,
+    );
+    const sent = (path: string) =>
+      stub.requests.find((r) => r.method === "POST" && r.url === path)?.headers[
+        "x-fleet-expected-home"
+      ];
+    expect(sent("/api/tasks")).toBe("main");
+    expect(sent("/api/tasks/far-3/deps")).toBe("secondmate");
+    expect(stub.requests.every((r) => r.headers["x-fleet-expected-home"])).toBe(
+      true,
+    );
     // A store has one id space: an id another home holds is not minted again.
     const mint = async (ctx: TasksContext) =>
       JSON.parse(await addCommand(["Pick a host", "--mint", "--json"], ctx))

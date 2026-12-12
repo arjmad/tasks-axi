@@ -741,15 +741,25 @@ export class FleetTasksStore implements Store {
   // HTTP
   // -------------------------------------------------------------------------
 
+  /**
+   * One request to the server. A scoped home names itself on every request as
+   * `x-fleet-expected-home`, so the server refuses a by-id write to a row
+   * another home holds, checked on the locked row: a handoff that lands
+   * between this call's read and its write is never written over. `home`
+   * overrides it for a write to a row this call itself filed into another
+   * home.
+   */
   private async request<T>(
     method: "GET" | "POST",
     path: string,
     payload?: unknown,
+    home: string | undefined = this.home,
   ): Promise<T> {
     const headers: Record<string, string> = {
       Accept: "application/json",
       "x-fleet-harness": this.harness,
     };
+    if (home !== undefined) headers["x-fleet-expected-home"] = home;
     if (this.token) headers.Authorization = `Bearer ${this.token}`;
     if (this.actor) headers["x-fleet-actor"] = this.actor;
     if (this.session) headers["x-fleet-session"] = this.session;
@@ -987,9 +997,12 @@ export class FleetTasksStore implements Store {
       );
     }
     const deps = input.deps ?? [];
+    // its links are written as the home the row was filed into
+    const filedHome =
+      this.home === undefined ? undefined : (body.task.home ?? MAIN_HOME);
     for (const [index, dep] of deps.entries()) {
       try {
-        await this.postDep(input.id, dep);
+        await this.postDep(input.id, dep, filedHome);
       } catch (err) {
         const missing = deps.slice(index).map((d) => d.id);
         const cause = err instanceof Error ? err.message : String(err);
@@ -1389,11 +1402,20 @@ export class FleetTasksStore implements Store {
     return { ...payload, lease_minutes: validLeaseMinutes(this.leaseMinutes) };
   }
 
-  private async postDep(id: string, dep: Dep): Promise<void> {
-    await this.request("POST", this.taskPath(id, "deps"), {
-      depends_on_id: dep.id,
-      rel_type: DEP_TO_REL[dep.type],
-    });
+  private async postDep(
+    id: string,
+    dep: Dep,
+    home: string | undefined = this.home,
+  ): Promise<void> {
+    await this.request(
+      "POST",
+      this.taskPath(id, "deps"),
+      {
+        depends_on_id: dep.id,
+        rel_type: DEP_TO_REL[dep.type],
+      },
+      home,
+    );
   }
 
   async addDep(id: string, dep: Dep): Promise<boolean> {
