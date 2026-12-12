@@ -15,6 +15,8 @@ import {
   taskInputToRow,
 } from "../../src/backends/fleet-tasks.js";
 import {
+  ADD_HELP,
+  LIST_HELP,
   addCommand,
   listCommand,
   rmCommand,
@@ -24,10 +26,12 @@ import {
 import { answerCommand } from "../../src/commands/answer.js";
 import { publicFollowupCommand } from "../../src/commands/public-followup.js";
 import {
+  blockCommand,
   doneCommand,
   holdCommand,
   renewCommand,
   mvCommand,
+  READY_HELP,
   readyCommand,
   reopenCommand,
   startCommand,
@@ -58,6 +62,13 @@ interface StubRow {
   created_at: string;
   updated_at: string;
   closed_at: string | null;
+  /** apps/tasks' firstmate home: null is the main home (`main`). */
+  home?: string | null;
+}
+
+/** How apps/tasks stores a home it is given: `main` (or none) is null. */
+function stubHome(value: unknown): string | null {
+  return typeof value === "string" && value && value !== "main" ? value : null;
 }
 
 /** Apps' isCaptainTask (policy.js). */
@@ -96,6 +107,8 @@ class StubFleetTasks {
   stallBody = false;
   /** Fail every POST /deps with a 500 while set. */
   failDeps = false;
+  /** Fail a GET of each of these ids with a 500 (one row's read falls over). */
+  failGetIds = new Set<string>();
   /** The caller's role: an operator may not edit rows or move lanes. */
   role: "operator" | "superuser" = "operator";
   private server!: Server;
@@ -147,9 +160,7 @@ class StubFleetTasks {
     return (
       this.role === "superuser" &&
       row.kind === "idea" &&
-      !(
-        typeof input.captain_words === "string" && input.captain_words.trim()
-      )
+      !(typeof input.captain_words === "string" && input.captain_words.trim())
     );
   }
 
@@ -199,6 +210,12 @@ class StubFleetTasks {
       .split("/")
       .filter(Boolean)
       .map(decodeURIComponent);
+    if (
+      req.method === "GET" &&
+      parts.length === 3 &&
+      this.failGetIds.has(parts[2]!)
+    )
+      return fail(500, "boom", "down");
     if (parts[0] !== "api" || parts[1] !== "tasks")
       return fail(404, "nope", "no route");
     // Like Express, the static ready-list route matches the raw path only.
@@ -208,11 +225,15 @@ class StubFleetTasks {
     if (req.method === "GET" && parts.length === 2) {
       const lane = url.searchParams.get("lane");
       const repo = url.searchParams.get("repo");
+      const home = url.searchParams.get("home");
+      if (home !== null && !home.trim())
+        return fail(400, "invalid_home", "home filter must not be blank");
       const tasks = [...this.rows.values()]
         .filter((t) =>
           lane ? t.lane === lane : !["done", "dropped"].includes(t.lane),
         )
         .filter((t) => !repo || t.repo === repo)
+        .filter((t) => home === null || (t.home ?? null) === stubHome(home))
         .slice(0, Number(url.searchParams.get("limit") ?? 2000))
         .map((t) => ({
           ...t,
@@ -248,6 +269,7 @@ class StubFleetTasks {
         domain: typeof input.domain === "string" ? input.domain : "fleet",
         wake_at: typeof input.wake_at === "string" ? input.wake_at : null,
         options_json: (input.options_json as Record<string, unknown>) ?? null,
+        home: stubHome(input.home),
       });
       let claim: StubClaim | null = null;
       if (lane === "active") {
@@ -311,6 +333,7 @@ class StubFleetTasks {
         if (key in edit)
           (row as unknown as Record<string, unknown>)[key] = edit[key];
       }
+      if ("home" in edit) row.home = stubHome(edit.home);
       return send(200, { task: row });
     }
 
@@ -732,8 +755,9 @@ describe("fleet-tasks read mapping", () => {
       ["triage-1", "queued"],
       ["shipped-1", "done"],
     ]);
+    // blocked_by names open blockers only, so each listed edge is marked open.
     expect(all.find((t) => t.id === "work-1")?.deps).toEqual([
-      { type: "blocked-by", id: "blocker-1" },
+      { type: "blocked-by", id: "blocker-1", open: true },
     ]);
     expect(
       (await store.list({ state: "done" })).items.map((t) => t.id),
@@ -1030,7 +1054,10 @@ describe("fleet-tasks writes", () => {
     await startCommand(["plain-1"], ctxFor());
     stub.row({ id: "long-1", lane: "ready" });
     await startCommand(["long-1"], ctxFor({ leaseMinutes: 1440 }));
-    await addCommand(["new-1", "New", "--start"], ctxFor({ leaseMinutes: 1440 }));
+    await addCommand(
+      ["new-1", "New", "--start"],
+      ctxFor({ leaseMinutes: 1440 }),
+    );
     await addCommand(["new-2", "Queued"], ctxFor({ leaseMinutes: 1440 }));
     const bodies = stub.writes().map((w) => [w.url, w.body?.lease_minutes]);
     expect(bodies).toEqual([
@@ -1055,8 +1082,14 @@ describe("fleet-tasks writes", () => {
     // The generation is printed once, at start, and never again.
     expect(out).not.toContain("gen-1");
     // The heartbeat's receipt is the result: renew makes no other request.
-    expect(stub.requests.slice(before).map((r) => [r.method, r.url, r.body])).toEqual([
-      ["POST", "/api/tasks/work-1/heartbeat", { generation: "gen-1", lease_minutes: 1440 }],
+    expect(
+      stub.requests.slice(before).map((r) => [r.method, r.url, r.body]),
+    ).toEqual([
+      [
+        "POST",
+        "/api/tasks/work-1/heartbeat",
+        { generation: "gen-1", lease_minutes: 1440 },
+      ],
     ]);
     stub.failGets = true;
     const json = JSON.parse(
@@ -2124,6 +2157,386 @@ describe("fleet-tasks idea answers relayed with his words", () => {
     }
     expect(posts("done")).toEqual([]);
     expect(posts("lane")).toEqual([]);
+  });
+});
+
+describe("fleet-tasks homes", () => {
+  /** A context resolved as firstmate resolves one, from the environment. */
+  const homeCtx = (home: string | undefined): TasksContext => {
+    const ctx = resolveTasksContext({
+      backend: "fleet-tasks",
+      cwd: "/nonexistent",
+      home: "/nonexistent",
+      env: {
+        TASKS_AXI_FLEET_TASKS_URL: stub.url,
+        ...(home !== undefined ? { TASKS_AXI_FLEET_TASKS_HOME: home } : {}),
+      },
+    });
+    return ctx;
+  };
+  const seed = () => {
+    stub.row({ id: "main-1", lane: "ready" });
+    stub.row({ id: "mate-1", lane: "ready", home: "secondmate" });
+    stub.row({ id: "mate-done", lane: "done", home: "secondmate" });
+    stub.row({ id: "main-done", lane: "done" });
+  };
+  const ids = async (ctx: TasksContext) =>
+    (await ctx.store.list({})).items.map((t) => t.id).sort();
+  const listUrls = () =>
+    stub.requests
+      .filter((r) => r.method === "GET" && r.url.startsWith("/api/tasks?"))
+      .map((r) => new URL(r.url, "http://stub").searchParams.get("home"));
+
+  it("lists and readies only the home it is given, on every list request", async () => {
+    seed();
+    expect(await ids(homeCtx("secondmate"))).toEqual(["mate-1", "mate-done"]);
+    expect(await ids(homeCtx("main"))).toEqual(["main-1", "main-done"]);
+    const ready = await readyCommand([], homeCtx("secondmate"));
+    expect(ready).toContain("mate-1");
+    expect(ready).not.toContain("main-1");
+    expect(new Set(listUrls())).toEqual(new Set(["secondmate", "main"]));
+    // unset reads every home and names none, as before
+    stub.requests.length = 0;
+    expect(await ids(homeCtx(undefined))).toEqual([
+      "main-1",
+      "main-done",
+      "mate-1",
+      "mate-done",
+    ]);
+    expect(listUrls().every((h) => h === null)).toBe(true);
+  });
+
+  it("files a new row in its home unless --meta home= names another, and shows any home's row with its home", async () => {
+    seed();
+    await addCommand(["mate-2", "a mate row"], homeCtx("secondmate"));
+    expect(stub.writes().at(-1)?.body).toMatchObject({ home: "secondmate" });
+    expect(stub.rows.get("mate-2")?.home).toBe("secondmate");
+    await addCommand(["main-2", "a main row"], homeCtx("main"));
+    expect(stub.writes().at(-1)?.body).toMatchObject({ home: "main" });
+    expect(stub.rows.get("main-2")?.home).toBeNull();
+    await addCommand(
+      ["over-1", "filed for main", "--meta", "home=main"],
+      homeCtx("secondmate"),
+    );
+    expect(stub.rows.get("over-1")?.home).toBeNull();
+    await addCommand(["any-1", "no home"], homeCtx(undefined));
+    expect(stub.writes().at(-1)?.body).not.toHaveProperty("home");
+    // show by id sees only this home's row, unless --any-home, and an
+    // unscoped store sees every home's; each carries the row's home
+    await expect(
+      showCommand(["mate-1", "--json"], homeCtx("main")),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    for (const [args, ctx] of [
+      [["mate-1", "--json", "--any-home"], homeCtx("main")],
+      [["mate-1", "--json"], homeCtx(undefined)],
+      [["mate-1", "--json"], homeCtx("secondmate")],
+    ] as const) {
+      const shown = JSON.parse(await showCommand([...args], ctx));
+      expect(shown.task.meta.home).toBe("secondmate");
+    }
+  });
+
+  it("acts by id only on its own home's row, refusing another home's before any write", async () => {
+    seed();
+    stub.role = "superuser";
+    stub.row({
+      id: "mate-call",
+      lane: "scheduled",
+      kind: "task",
+      owner: "arjun",
+      home: "secondmate",
+      wake_at: "2026-12-20T17:00:00.000Z",
+    });
+    const dir = mkdtempSync(join(tmpdir(), "tasks-axi-homes-"));
+    const words = join(dir, "words.txt");
+    writeFileSync(words, "Ship it.\n");
+    const main = homeCtx("main");
+    const attempts: (() => Promise<unknown>)[] = [
+      () => startCommand(["mate-1"], main),
+      () => doneCommand(["mate-1"], main),
+      () => main.store.transition("mate-1", "queued"),
+      () => updateCommand(["mate-1", "--title", "renamed"], main),
+      () => updateCommand(["mate-1", "--meta", "home=main"], main),
+      () => holdCommand(["mate-1", "--reason", "wait"], main),
+      () => unholdCommand(["mate-1"], main),
+      () => blockCommand(["mate-1", "--by", "main-1"], main),
+      () =>
+        answerCommand(
+          ["mate-call", "--words-file", words, "--decision", "Ship"],
+          main,
+        ),
+    ];
+    for (const attempt of attempts) {
+      stub.requests.length = 0;
+      await expect(attempt()).rejects.toMatchObject({ code: "NOT_FOUND" });
+      expect(stub.requests.filter((r) => r.method === "POST")).toEqual([]);
+    }
+    // The home that holds the row acts on it, and its closes and answers
+    // name that home, so a row moved meanwhile is refused by the store.
+    const mate = homeCtx("secondmate");
+    await doneCommand(["mate-1"], mate);
+    await answerCommand(
+      ["mate-call", "--words-file", words, "--decision", "Ship"],
+      mate,
+    );
+    const named = stub.requests.filter(
+      (r) => r.method === "POST" && /\/(done|answer)$/.test(r.url),
+    );
+    expect(named.map((r) => r.body?.expected_home)).toEqual([
+      "secondmate",
+      "secondmate",
+    ]);
+  });
+
+  it("checks a blocker and mints an id in every home", async () => {
+    seed();
+    const main = homeCtx("main");
+    await blockCommand(["main-1", "--by", "mate-1"], main);
+    expect(stub.deps).toContainEqual(
+      expect.objectContaining({ task_id: "main-1", depends_on_id: "mate-1" }),
+    );
+    // The add's receipt reads that blocker by id, as show does.
+    const filed = JSON.parse(
+      await addCommand(
+        ["main-3", "blocked", "--blocked-by", "mate-1", "--json"],
+        main,
+      ),
+    );
+    expect(filed.task.blocked).toBe(true);
+    expect(filed.task.blocked_by).toEqual(["mate-1"]);
+    // A filing into another home is retried there, cannot take an id another
+    // home holds, and cannot be started from here, so no home keeps a claim
+    // on another home's row.
+    await addCommand(["far-1", "Far", "--meta", "home=secondmate"], main);
+    const again = JSON.parse(
+      await addCommand(
+        ["far-1", "Far", "--meta", "home=secondmate", "--json"],
+        main,
+      ),
+    );
+    expect(again.already).toBe(true);
+    await expect(
+      addCommand(["far-1", "Far", "--meta", "home=main"], main),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    stub.requests.length = 0;
+    await expect(
+      addCommand(
+        ["far-2", "Far", "--start", "--meta", "home=secondmate"],
+        main,
+      ),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    expect(stub.requests.filter((r) => r.method === "POST")).toEqual([]);
+    // Every request names this home, so the server refuses a write to a row
+    // a handoff moved meanwhile; a link on a row filed into another home names
+    // that home.
+    stub.requests.length = 0;
+    await addCommand(
+      ["far-3", "Far", "--blocked-by", "main-1", "--meta", "home=secondmate"],
+      main,
+    );
+    const sent = (path: string) =>
+      stub.requests.find((r) => r.method === "POST" && r.url === path)?.headers[
+        "x-fleet-expected-home"
+      ];
+    expect(sent("/api/tasks")).toBe("main");
+    expect(sent("/api/tasks/far-3/deps")).toBe("secondmate");
+    expect(stub.requests.every((r) => r.headers["x-fleet-expected-home"])).toBe(
+      true,
+    );
+    // A store has one id space: an id another home holds is not minted again.
+    const mint = async (ctx: TasksContext) =>
+      JSON.parse(await addCommand(["Pick a host", "--mint", "--json"], ctx))
+        .task.id as string;
+    const taken = await mint(homeCtx("secondmate"));
+    const fresh = await mint(main);
+    expect(fresh).not.toBe(taken);
+    expect(stub.rows.get(taken)?.home).toBe("secondmate");
+    expect(stub.rows.get(fresh)?.home).toBeNull();
+  });
+
+  it("hands a row to another home with one edit, and back", async () => {
+    seed();
+    stub.role = "superuser";
+    await updateCommand(
+      ["main-1", "--meta", "home=secondmate"],
+      homeCtx("main"),
+    );
+    const edits = stub.requests.filter(
+      (r) => r.method === "POST" && r.url.endsWith("/edit"),
+    );
+    expect(edits.at(-1)?.body).toEqual({ home: "secondmate" });
+    expect(await ids(homeCtx("main"))).toEqual(["main-done"]);
+    expect(await ids(homeCtx("secondmate"))).toContain("main-1");
+    // Once moved, the row is the receiving home's to hand back.
+    await expect(
+      updateCommand(["main-1", "--meta", "home=main"], homeCtx("main")),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await updateCommand(
+      ["main-1", "--meta", "home=main"],
+      homeCtx("secondmate"),
+    );
+    expect(await ids(homeCtx("main"))).toEqual(["main-1", "main-done"]);
+  });
+
+  it("refuses a blank or malformed home when the store is built, before any request", () => {
+    seed();
+    for (const bad of ["", "  ", "-x", "a b", "x".repeat(65)]) {
+      stub.requests.length = 0;
+      // A list would read every home, and a by-id write would land before
+      // anything checked the home, so no command gets a store at all.
+      expect(() => homeCtx(bad)).toThrow(
+        expect.objectContaining({ code: "VALIDATION_ERROR" }),
+      );
+      expect(stub.requests).toEqual([]);
+    }
+  });
+
+  it("hands a row to main twice with one edit: main is the stored null", async () => {
+    seed();
+    stub.role = "superuser";
+    await updateCommand(
+      ["mate-1", "--meta", "home=main"],
+      homeCtx("secondmate"),
+    );
+    expect(stub.rows.get("mate-1")?.home).toBeNull();
+    const edits = () =>
+      stub.requests.filter(
+        (r) => r.method === "POST" && r.url.endsWith("/edit"),
+      );
+    expect(edits().at(-1)?.body).toEqual({ home: null });
+    const before = edits().length;
+    const again = JSON.parse(
+      await updateCommand(
+        ["mate-1", "--meta", "home=main", "--json"],
+        homeCtx("main"),
+      ),
+    );
+    expect(edits().length).toBe(before);
+    expect(again.already).toBe(true);
+  });
+
+  it("keeps work blocked by an open blocker another home holds", async () => {
+    stub.row({ id: "work", lane: "ready" });
+    stub.row({ id: "blocker", lane: "ready", home: "secondmate" });
+    stub.row({ id: "free", lane: "ready" });
+    stub.deps.push({
+      task_id: "work",
+      depends_on_id: "blocker",
+      rel_type: "blocks",
+    });
+    const ready = await readyCommand([], homeCtx("main"));
+    expect(ready).toContain("free");
+    expect(ready).not.toContain("work");
+    const blocked = await listCommand(["--blocked"], homeCtx("main"));
+    expect(blocked).toContain("work");
+    const shown = JSON.parse(
+      await showCommand(["work", "--json"], homeCtx("main")),
+    );
+    expect(shown.task.blocked).toBe(true);
+    expect(shown.task.blocked_by).toEqual(["blocker"]);
+    // Once the blocker closes, the work is ready again.
+    stub.rows.get("blocker")!.lane = "done";
+    expect(await readyCommand([], homeCtx("main"))).toContain("work");
+  });
+
+  it("reads another home's open blocker the same way on an any-home read and a no-op update", async () => {
+    stub.row({ id: "work", lane: "ready" });
+    stub.row({ id: "blocker", lane: "ready", home: "secondmate" });
+    stub.deps.push({
+      task_id: "work",
+      depends_on_id: "blocker",
+      rel_type: "blocks",
+    });
+    stub.role = "superuser";
+    const anyHome = JSON.parse(
+      await showCommand(
+        ["work", "--json", "--any-home"],
+        homeCtx("secondmate"),
+      ),
+    );
+    expect(anyHome.task.blocked).toBe(true);
+    await updateCommand(["work", "--title", "Work", "--json"], homeCtx("main"));
+    const again = JSON.parse(
+      await updateCommand(
+        ["work", "--title", "Work", "--json"],
+        homeCtx("main"),
+      ),
+    );
+    expect(again.already).toBe(true);
+    expect(again.task.blocked).toBe(true);
+  });
+
+  it("keeps a claim's generation when a blocker read fails after the claim", async () => {
+    stub.row({ id: "gated", lane: "ready" });
+    stub.row({ id: "gate", lane: "done" });
+    stub.deps.push({
+      task_id: "gated",
+      depends_on_id: "gate",
+      rel_type: "blocks",
+    });
+    stub.failGetIds.add("gate");
+    const out = await startCommand(["gated"], homeCtx("main"));
+    // homeCtx runs on the real clock, so the stub's lease reads lapsed; the
+    // generation is what must not be lost
+    expect(out).toContain("ok: start gated -> ");
+    expect(out).toContain("(claim gen-");
+  });
+
+  it("refuses to hand off a row under a live claim, before any edit", async () => {
+    seed();
+    stub.role = "superuser";
+    stub.rows.get("main-1")!.lane = "active";
+    stub.claims.set("main-1", {
+      task_id: "main-1",
+      claimed_by: "worker",
+      generation: "gen-live",
+      lease_expires_at: "2999-01-01T00:00:00.000Z",
+    });
+    const before = stub.requests.length;
+    await expect(
+      updateCommand(["main-1", "--meta", "home=secondmate"], homeCtx("main")),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(
+      stub.requests
+        .slice(before)
+        .filter((r) => r.method === "POST" && r.url.endsWith("/edit")),
+    ).toEqual([]);
+  });
+
+  it("names no follow-up the caller's home cannot run after filing or handing a row elsewhere", async () => {
+    seed();
+    stub.role = "superuser";
+    const filed = await addCommand(
+      ["far-1", "Far work", "--meta", "home=secondmate"],
+      homeCtx("main"),
+    );
+    expect(filed).not.toMatch(/tasks-axi (start|show) far-1/);
+    expect(filed).not.toContain("--full");
+    const moved = await updateCommand(
+      ["main-1", "--meta", "home=secondmate"],
+      homeCtx("main"),
+    );
+    expect(moved).not.toContain("show main-1 --full");
+  });
+
+  it("blocks its own row by another home's blocker, with a receipt", async () => {
+    seed();
+    const out = JSON.parse(
+      await blockCommand(
+        ["main-1", "--by", "mate-1", "--json"],
+        homeCtx("main"),
+      ),
+    );
+    expect(out.ok).toBe(true);
+    expect(out.task.id).toBe("main-1");
+    expect(out.task.blocked).toBe(true);
+    expect(out.task.blocked_by).toEqual(["mate-1"]);
+  });
+
+  it("names the home in the help of list, ready and add", () => {
+    for (const help of [LIST_HELP, READY_HELP, ADD_HELP]) {
+      expect(help).toContain("TASKS_AXI_FLEET_TASKS_HOME");
+    }
   });
 });
 

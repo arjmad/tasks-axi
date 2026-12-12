@@ -60,6 +60,7 @@ flags:
   --mint [--prefix <p>]   mint a slug-xx id from the title instead of passing one
   --meta <key>=<value> (repeatable)   a backend-native field; a value opening with { or [ is JSON
   --json   print the resulting task as a JSON object
+fleet-tasks: TASKS_AXI_FLEET_TASKS_HOME=<main|secondmate-id> files the row in that home, unless --meta home= names another
 examples:
   tasks-axi add lavish-foo-q9 "fix summary toggle" --kind ship --repo lavish-axi --start
   tasks-axi add fm-x "adopt lease" --blocked-by treehouse-lease-t4
@@ -73,16 +74,19 @@ flags:
     .sort()
     .join(", ")})
   --json   print {count, total, tasks} with each matched task in full
+fleet-tasks: TASKS_AXI_FLEET_TASKS_HOME=<main|secondmate-id> lists only that home's rows
 examples:
   tasks-axi list --state queued
   tasks-axi list --repo no-mistakes --fields blocked_by,created
   tasks-axi list --blocked`;
 
-export const SHOW_HELP = `usage: tasks-axi show <id> [--full] [--json]
+export const SHOW_HELP = `usage: tasks-axi show <id> [--full] [--json] [--any-home]
 aliases: view
 flags:
   --full   show the whole body
   --json   print {task} with the task in full
+  --any-home   on fleet-tasks, read the task whatever TASKS_AXI_FLEET_TASKS_HOME
+               holds it (by id, a home otherwise sees only its own tasks)
 examples:
   tasks-axi show homemux-h7
   tasks-axi show homemux-h7 --full`;
@@ -169,13 +173,19 @@ function parseDeps(args: string[]): Dep[] {
   }));
 }
 
+/** A task's `home` as a name: none (or blank) is the main home. */
+function homeName(home: unknown): string {
+  return typeof home === "string" && home.trim() !== "" ? home.trim() : "main";
+}
+
 async function requireExistingBlockers(
   store: Store,
   deps: Dep[],
 ): Promise<void> {
   for (const dep of deps) {
     if (dep.type !== "blocked-by") continue;
-    if (await store.get(dep.id)) continue;
+    // A blocker may live in any home: it blocks wherever it is.
+    if (await store.get(dep.id, { anyHome: true })) continue;
     throw new AxiError(`blocker "${dep.id}" not found`, "VALIDATION_ERROR", [
       "Create the blocker task first, or choose an existing task id",
     ]);
@@ -279,13 +289,14 @@ async function mintAvailableId(
   title: string,
   prefix?: string,
 ): Promise<string> {
+  // An id is one per store, whatever home holds it.
   const first = mintId(title, prefix);
-  if (!(await store.get(first))) return first;
+  if (!(await store.get(first, { anyHome: true }))) return first;
 
   for (const suffix of MINT_SUFFIXES) {
     const candidate = mintIdForSuffix(title, suffix, prefix);
     if (candidate === first) continue;
-    if (!(await store.get(candidate))) return candidate;
+    if (!(await store.get(candidate, { anyHome: true }))) return candidate;
   }
 
   throw new AxiError("Could not mint a unique id for this title", "CONFLICT", [
@@ -361,7 +372,20 @@ export async function addCommand(
   const links = parseLinks(pr, report);
 
   if (!mint) {
-    const existing = await store.get(id);
+    // A row filed into another home (`--meta home=`) is read there on a
+    // retry; an id another home holds is no retry of this filing.
+    const target = typeof meta?.home === "string" ? meta.home : undefined;
+    const existing = await store.get(id, { anyHome: target !== undefined });
+    if (
+      existing &&
+      target !== undefined &&
+      homeName(existing.meta?.home) !== homeName(target)
+    ) {
+      throw new AxiError(
+        `Task "${id}" already exists in home ${homeName(existing.meta?.home)}, not ${homeName(target)}`,
+        "CONFLICT",
+      );
+    }
     if (existing) {
       const all = (await store.list({})).items;
       return renderMutation({
@@ -374,14 +398,16 @@ export async function addCommand(
           already: true,
           task: taskToJson(existing, all),
         },
+        // a row filed into another home is read there, so no hint names
+        // a follow-up this home could run
         detail: renderTaskDetail(
           existing,
           all,
           false,
-          showFullTextHint(existing),
+          target === undefined ? showFullTextHint(existing) : undefined,
         ),
         suggestions:
-          existing.kind === "public-followup"
+          existing.kind === "public-followup" || target !== undefined
             ? []
             : getSuggestions({
                 action: "add",
@@ -410,19 +436,28 @@ export async function addCommand(
 
   const task = await store.create(input);
   const all = await listAfterWrite(store, task);
+  // a row filed into a named home is that home's to start and show
+  const elsewhere = typeof meta?.home === "string";
   return renderMutation({
     json,
     confirm: `added ${id}${addAttrs(task)} -> ${stateLabel(task.state)}${claimNote(task)}`,
     jsonPayload: { ok: true, action: "add", task: taskToJson(task, all) },
-    detail: renderTaskDetail(task, all, false, showFullTextHint(task)),
-    suggestions: getSuggestions({
-      action: "add",
-      id,
-      state: task.state,
-      held: isHoldActive(task),
-      claim: claimGeneration(task),
-      globals: context?.suggestionGlobals,
-    }),
+    detail: renderTaskDetail(
+      task,
+      all,
+      false,
+      elsewhere ? undefined : showFullTextHint(task),
+    ),
+    suggestions: elsewhere
+      ? []
+      : getSuggestions({
+          action: "add",
+          id,
+          state: task.state,
+          held: isHoldActive(task),
+          claim: claimGeneration(task),
+          globals: context?.suggestionGlobals,
+        }),
   });
 }
 
@@ -546,10 +581,11 @@ export async function showCommand(
   const args = [...rawArgs];
   const full = takeBoolFlag(args, "--full");
   const json = takeBoolFlag(args, "--json");
+  const anyHome = takeBoolFlag(args, "--any-home");
   const positionals = requirePositionals(args, 1, 1, SHOW_HELP.split("\n")[0]);
   const id = requireId(positionals[0], "id");
 
-  const task = await store.get(id);
+  const task = await store.get(id, { anyHome });
   if (!task) throw notFound(id, { globals: context?.suggestionGlobals });
 
   const all = (await store.list({})).items;
@@ -646,6 +682,9 @@ export async function updateCommand(
   const task = result.task;
   const changed = orderUpdateChanges(result.changed);
   const already = changed.length === 0;
+  // a row handed to another home is read there, so no hint names a
+  // follow-up this home could run
+  const moved = !already && meta?.home !== undefined;
   const all = (await store.list({})).items;
   return renderMutation({
     json,
@@ -660,12 +699,19 @@ export async function updateCommand(
       changed,
       task: taskToJson(task, all),
     },
-    detail: renderTaskDetail(task, all, false, showFullTextHint(task)),
-    suggestions: getSuggestions({
-      action: "update",
-      id,
-      globals: context?.suggestionGlobals,
-    }),
+    detail: renderTaskDetail(
+      task,
+      all,
+      false,
+      moved ? undefined : showFullTextHint(task),
+    ),
+    suggestions: moved
+      ? []
+      : getSuggestions({
+          action: "update",
+          id,
+          globals: context?.suggestionGlobals,
+        }),
   });
 }
 

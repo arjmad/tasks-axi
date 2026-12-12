@@ -56,6 +56,7 @@ function createStore(config: ResolvedConfig, env: NodeJS.ProcessEnv): Store {
       ...optionalEnv("host", env.TASKS_AXI_FLEET_TASKS_HOST),
       ...optionalEnv("claim", env.TASKS_AXI_FLEET_TASKS_CLAIM),
       ...leaseMinutesEnv(env.TASKS_AXI_FLEET_TASKS_LEASE_MINUTES),
+      ...homeEnv(env.TASKS_AXI_FLEET_TASKS_HOME),
     });
   }
   throw new AxiError(`Unsupported backend "${config.backend}"`, "UNSUPPORTED", [
@@ -82,6 +83,16 @@ function leaseMinutesEnv(value: string | undefined): { leaseMinutes?: number } {
   return {
     leaseMinutes: /^[0-9]+$/.test(trimmed) ? Number(trimmed) : Number.NaN,
   };
+}
+
+/**
+ * TASKS_AXI_FLEET_TASKS_HOME as a home; unset is none (every home). A set but
+ * blank value is kept, for the store to refuse: a caller that meant to scope
+ * its reads must never read every home instead.
+ */
+function homeEnv(value: string | undefined): { home?: string } {
+  if (value === undefined) return {};
+  return { home: value.trim() };
 }
 
 /** Narrow an optional context to a present one (the resolver always sets it). */

@@ -123,7 +123,8 @@ export const READY_HELP = `usage: tasks-axi ready [--repo <name>] [--include-hel
 List unblocked, unheld queued work dispatchable right now.
 Public-followup obligations are never dispatchable and appear only in the separate
 ready_public_followups group; use tasks-axi public-followup ready for their full payloads.
-Held work is excluded by default; --include-held shows it in a separate held group.`;
+Held work is excluded by default; --include-held shows it in a separate held group.
+fleet-tasks: TASKS_AXI_FLEET_TASKS_HOME=<main|secondmate-id> reads only that home's rows.`;
 
 export const MV_HELP = `usage: tasks-axi mv <id> [<id>...] --to <path-or-dir>
 Move one or more tasks to another backlog file in a single atomic transaction.
@@ -445,7 +446,8 @@ function sameHold(left: Hold | undefined, right: Hold | undefined): boolean {
 }
 
 async function requireExistingBlocker(store: Store, id: string): Promise<void> {
-  if (await store.get(id)) return;
+  // A blocker may live in any home: it blocks wherever it is.
+  if (await store.get(id, { anyHome: true })) return;
   throw new AxiError(`blocker "${id}" not found`, "VALIDATION_ERROR", [
     "Create the blocker task first, or choose an existing task id",
   ]);
@@ -471,8 +473,14 @@ export async function blockCommand(
   const dep: Dep = { type: "blocked-by", id: by };
   const added = await store.addDep(id, dep);
 
+  // A store scoped to one home may not list the task (a handoff may have
+  // moved it since the write), so its receipt reads it again by id, in any
+  // home, rather than reuse the pre-write copy.
   const all = (await store.list({})).items;
-  const task = all.find((t) => t.id === id) ?? current;
+  const task =
+    all.find((t) => t.id === id) ??
+    (await store.get(id, { anyHome: true })) ??
+    current;
   return renderMutation({
     json,
     confirm: added
@@ -515,7 +523,10 @@ export async function unblockCommand(
   const removed = await store.removeDep(id, { type: "blocked-by", id: by });
 
   const all = (await store.list({})).items;
-  const task = all.find((t) => t.id === id) ?? current;
+  const task =
+    all.find((t) => t.id === id) ??
+    (await store.get(id, { anyHome: true })) ??
+    current;
   return renderMutation({
     json,
     confirm: removed

@@ -18,7 +18,12 @@ import type {
 import { HOLD_KINDS } from "../model.js";
 import type { PublicFollowupMutation } from "../public-followup.js";
 import { PR_URL_EXPECTED } from "../pr-url.js";
-import type { Capabilities, CaptainAnswer, Store } from "../store.js";
+import type {
+  Capabilities,
+  CaptainAnswer,
+  GetOptions,
+  Store,
+} from "../store.js";
 import { deriveLinks } from "./markdown-grammar.js";
 
 /**
@@ -92,6 +97,13 @@ export interface FleetTasksStoreOptions {
    * server's default.
    */
   leaseMinutes?: number;
+  /**
+   * The firstmate home this caller works for: sent as `home` on every list
+   * (so `list` and `ready` read only that home's rows) and on create (the new
+   * row's home). `main` is the main home; a secondmate home is its id. Omit to
+   * read every home, as before.
+   */
+  home?: string;
   timeoutMs?: number;
   /** Local YYYY-MM-DD for date-gated holds (tests pin it). */
   today?: () => string;
@@ -117,6 +129,8 @@ interface FtRow {
   created_at?: string | null;
   updated_at?: string | null;
   closed_at?: string | null;
+  /** The secondmate home that holds the row; null (or absent) is the main home. */
+  home?: string | null;
   blocked_by?: string[];
   claim?: FtClaim | null;
   [key: string]: unknown;
@@ -171,6 +185,7 @@ const META_COLUMNS = [
   "asked_ref",
   "options_json",
   "proof_json",
+  "home",
 ] as const;
 
 /** Create-time inputs a caller may pass through `meta`. */
@@ -187,6 +202,7 @@ const META_INPUTS = [
   "asked_person",
   "asked_ref",
   "options_json",
+  "home",
 ] as const;
 
 /** Columns the row edit (POST /api/tasks/:id/edit) takes through `update --meta`. */
@@ -196,7 +212,37 @@ const META_EDITS = [
   "batch_tag",
   "asked_person",
   "options_json",
+  "home",
 ] as const;
+
+/** A firstmate home as Fleet Tasks takes one: `main` or a secondmate's id. */
+const HOME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/** The main home's name; the store keeps it as a null `home`. */
+const MAIN_HOME = "main";
+
+/**
+ * The configured home, refused when the store is built, before any request:
+ * a malformed one would otherwise read every home on a list, and a by-id
+ * write could land before anything checked it.
+ */
+function validHome(home: string): string {
+  if (!HOME_RE.test(home)) {
+    throw new AxiError(
+      `Invalid Fleet Tasks home: ${home}`,
+      "VALIDATION_ERROR",
+      [
+        "Set TASKS_AXI_FLEET_TASKS_HOME to main or a secondmate id (letters, digits, '.', '_', '-'), or unset it to read every home",
+      ],
+    );
+  }
+  return home;
+}
+
+/** A `home` edit as the store keeps it: the main home is null. */
+function storedHome(value: unknown): unknown {
+  return value === MAIN_HOME ? null : value;
+}
 
 const DEP_TO_REL: Record<DepType, string> = {
   "blocked-by": "blocks",
@@ -383,8 +429,11 @@ export function rowToTask(
       if (type) task.deps.push({ type, id: dep.depends_on_id });
     }
   } else {
+    // A listed row's blocked_by names only open blockers, from every home,
+    // so a blocker another home holds (absent from a home-scoped list) still
+    // blocks.
     for (const id of row.blocked_by ?? []) {
-      task.deps.push({ type: "blocked-by", id });
+      task.deps.push({ type: "blocked-by", id, open: true });
     }
   }
 
@@ -576,6 +625,7 @@ export class FleetTasksStore implements Store {
   private readonly host?: string;
   private readonly claimGeneration?: string;
   private readonly leaseMinutes?: number;
+  private readonly home?: string;
   private readonly timeoutMs: number;
   private readonly today: () => string;
   private readonly now: () => number;
@@ -608,6 +658,7 @@ export class FleetTasksStore implements Store {
     if (options.leaseMinutes !== undefined) {
       this.leaseMinutes = options.leaseMinutes;
     }
+    if (options.home !== undefined) this.home = validHome(options.home);
     this.timeoutMs = options.timeoutMs ?? DEFAULT_FLEET_TASKS_TIMEOUT_MS;
     this.today = options.today ?? currentLocalDate;
     this.now = options.now ?? Date.now;
@@ -647,7 +698,7 @@ export class FleetTasksStore implements Store {
     const current = await this.requireShow(id);
     // A retried relay whose answer the store already took is a no-op.
     if (answerApplied(current.task, answer)) {
-      return { task: this.toTask(current), already: true };
+      return { task: await this.receipt(current), already: true };
     }
     if (CLOSED_LANES.has(current.task.lane)) {
       throw new AxiError(
@@ -678,23 +729,37 @@ export class FleetTasksStore implements Store {
       }
       payload.wake_at = new Date(`${answer.until}T00:00:00`).toISOString();
     }
+    this.expectedHome(payload);
     await this.request("POST", this.taskPath(id, "answer"), payload);
-    return { task: this.toTask(await this.requireShow(id)), already: false };
+    return {
+      task: await this.receipt(await this.requireShow(id, true)),
+      already: false,
+    };
   }
 
   // -------------------------------------------------------------------------
   // HTTP
   // -------------------------------------------------------------------------
 
+  /**
+   * One request to the server. A scoped home names itself on every request as
+   * `x-fleet-expected-home`, so the server refuses a by-id write to a row
+   * another home holds, checked on the locked row: a handoff that lands
+   * between this call's read and its write is never written over. `home`
+   * overrides it for a write to a row this call itself filed into another
+   * home.
+   */
   private async request<T>(
     method: "GET" | "POST",
     path: string,
     payload?: unknown,
+    home: string | undefined = this.home,
   ): Promise<T> {
     const headers: Record<string, string> = {
       Accept: "application/json",
       "x-fleet-harness": this.harness,
     };
+    if (home !== undefined) headers["x-fleet-expected-home"] = home;
     if (this.token) headers.Authorization = `Bearer ${this.token}`;
     if (this.actor) headers["x-fleet-actor"] = this.actor;
     if (this.session) headers["x-fleet-session"] = this.session;
@@ -773,12 +838,39 @@ export class FleetTasksStore implements Store {
     }
   }
 
-  private async requireShow(id: string): Promise<FtShow> {
+  /**
+   * Whether this store's home holds the row: always, unscoped. A store scoped
+   * to a home reads, writes and dispatches by id only its own rows, so a row
+   * another home holds is answered as absent; only a blocker check, a
+   * receipt after a write and `show --any-home` read past it.
+   */
+  private holds(row: FtRow): boolean {
+    return this.home === undefined || (row.home ?? MAIN_HOME) === this.home;
+  }
+
+  /**
+   * The row by id, refused as absent when another home holds it unless
+   * `anyHome` (a write already checked it, and its re-read may find it moved
+   * on, as a home edit does).
+   */
+  private async requireShow(id: string, anyHome = false): Promise<FtShow> {
     const shown = await this.show(id);
     if (!shown) {
       throw new AxiError(`Task "${id}" not found in Fleet Tasks`, "NOT_FOUND");
     }
+    if (!anyHome && !this.holds(shown.task)) {
+      throw new AxiError(
+        `Task "${id}" is in home ${shown.task.home ?? MAIN_HOME}'s backlog, not this home's (${this.home})`,
+        "NOT_FOUND",
+        [`Act on it from home ${shown.task.home ?? MAIN_HOME}, which holds it`],
+      );
+    }
     return shown;
+  }
+
+  /** A write's own view of the home it was made from, checked by the store. */
+  private expectedHome(payload: Record<string, unknown>): void {
+    if (this.home !== undefined) payload.expected_home = this.home;
   }
 
   private toTask(shown: FtShow, claim?: FtClaim | null): Task {
@@ -798,6 +890,8 @@ export class FleetTasksStore implements Store {
     query: TaskQuery,
   ): Promise<FtRow[]> {
     const params = new URLSearchParams({ limit: String(this.listCap) });
+    const home = this.homeParam();
+    if (home) params.set("home", home);
     if (lane) params.set("lane", lane);
     if (query.repo) params.set("repo", query.repo);
     if (query.kind) params.set("kind", query.kind);
@@ -831,9 +925,42 @@ export class FleetTasksStore implements Store {
   // Store
   // -------------------------------------------------------------------------
 
-  async get(id: string): Promise<Task | null> {
+  async get(id: string, opts: GetOptions = {}): Promise<Task | null> {
     const shown = await this.show(id);
-    return shown ? this.toTask(shown) : null;
+    if (!shown) return null;
+    if (!opts.anyHome && !this.holds(shown.task)) return null;
+    return this.receipt(shown);
+  }
+
+  /**
+   * A row this home read or wrote, as a task: scoped, each blocker is read by
+   * id, since the home's list may lack it (markOpenBlockers).
+   */
+  private async receipt(shown: FtShow, claim?: FtClaim | null): Promise<Task> {
+    const task = this.toTask(shown, claim);
+    if (this.home !== undefined) await this.markOpenBlockers(task);
+    return task;
+  }
+
+  /**
+   * A home-scoped list omits other homes' rows, and a shown row's deps carry
+   * no blocker state, so each blocker is read by id: an open one is marked
+   * `open` and still blocks this row wherever it lives. A blocker that cannot
+   * be read counts as open, so a write's receipt (a claim's one-time
+   * generation among it) is never lost to a failed blocker read.
+   */
+  private async markOpenBlockers(task: Task): Promise<void> {
+    for (const dep of task.deps) {
+      if (dep.type !== "blocked-by") continue;
+      let blocker: FtShow | null;
+      try {
+        blocker = await this.show(dep.id);
+      } catch {
+        dep.open = true;
+        continue;
+      }
+      if (blocker && !CLOSED_LANES.has(blocker.task.lane)) dep.open = true;
+    }
   }
 
   async list(query: TaskQuery): Promise<{ items: Task[]; total: number }> {
@@ -875,21 +1002,30 @@ export class FleetTasksStore implements Store {
       );
     }
     const deps = input.deps ?? [];
+    // its links are written as the home the row was filed into
+    const filedHome =
+      this.home === undefined ? undefined : (body.task.home ?? MAIN_HOME);
     for (const [index, dep] of deps.entries()) {
       try {
-        await this.postDep(input.id, dep);
+        await this.postDep(input.id, dep, filedHome);
       } catch (err) {
         const missing = deps.slice(index).map((d) => d.id);
         const cause = err instanceof Error ? err.message : String(err);
         const claimed = body.claim?.generation
           ? ` (claim ${body.claim.generation})`
           : "";
+        // A row filed into another home is linked from that home.
+        const rowHome = body.task.home ?? MAIN_HOME;
+        const scope =
+          this.home !== undefined && rowHome !== this.home
+            ? `TASKS_AXI_FLEET_TASKS_HOME=${rowHome} `
+            : "";
         throw new AxiError(
           `Created "${input.id}"${claimed} but could not link ${missing.join(", ")}: ${cause}`,
           "CONFLICT",
           missing.map(
             (m) =>
-              `Run \`tasks-axi block ${input.id} --by ${m} --backend ${FLEET_TASKS_BACKEND}\``,
+              `Run \`${scope}tasks-axi block ${input.id} --by ${m} --backend ${FLEET_TASKS_BACKEND}\``,
           ),
         );
       }
@@ -899,7 +1035,7 @@ export class FleetTasksStore implements Store {
     // start-active claim's one-time generation.
     let shown: FtShow;
     try {
-      shown = await this.requireShow(input.id);
+      shown = await this.requireShow(input.id, true);
     } catch (err) {
       if (!body.claim) throw err;
       shown = {
@@ -911,7 +1047,7 @@ export class FleetTasksStore implements Store {
         })),
       };
     }
-    return this.toTask(shown, body.claim ?? shown.claim ?? null);
+    return this.receipt(shown, body.claim ?? shown.claim ?? null);
   }
 
   async update(id: string, patch: TaskPatch): Promise<TaskUpdateResult> {
@@ -920,7 +1056,29 @@ export class FleetTasksStore implements Store {
     const task = this.toTask(current);
     // A retried `done --pr/--report/--note` on a closed row is checked against
     // the close proof Fleet Tasks stored, so it stays idempotent.
-    if (patchIsSatisfied(row, patch)) return { task, changed: [] };
+    if (patchIsSatisfied(row, patch)) {
+      return { task: await this.receipt(current), changed: [] };
+    }
+    // A live claim is its holder's, and that holder's home could no longer
+    // close or release the row once it moves, so a claimed row changes home
+    // only after its claim is released.
+    const home = patch.meta?.home;
+    const claim = current.claim;
+    if (
+      home !== undefined &&
+      canonicalJson(storedHome(home)) !== canonicalJson(row.home ?? null) &&
+      claim &&
+      !(
+        claim.lease_expires_at &&
+        Date.parse(claim.lease_expires_at) <= this.now()
+      )
+    ) {
+      throw new AxiError(
+        `Task "${id}" is claimed by ${claim.claimed_by}, so it cannot move to another home`,
+        "CONFLICT",
+        [`Its holder releases it first: \`tasks-axi reopen ${id}\``],
+      );
+    }
     if (
       CLOSED_LANES.has(row.lane) &&
       patch.captainWords !== undefined &&
@@ -992,7 +1150,14 @@ export class FleetTasksStore implements Store {
           [`Editable: ${META_EDITS.join(", ")}`],
         );
       }
-      const sent = key === "options_json" ? withoutWakeLane(value) : value;
+      // The store keeps the main home as null, so `home=main` sends null and
+      // a rerun finds nothing to change.
+      const sent =
+        key === "options_json"
+          ? withoutWakeLane(value)
+          : key === "home"
+            ? storedHome(value)
+            : value;
       const stored =
         key === "options_json"
           ? withoutWakeLane(row.options_json)
@@ -1009,6 +1174,7 @@ export class FleetTasksStore implements Store {
     if (patch.hold !== undefined) {
       move = this.holdMove(row, task, patch.hold);
       if (move && patch.captainWords) move.captain_words = patch.captainWords;
+      if (move) this.expectedHome(move);
       if (move) {
         const placement = patch.hold ? holdPlacement(patch.hold) : undefined;
         const options = optionsWithHold(
@@ -1046,9 +1212,11 @@ export class FleetTasksStore implements Store {
     if (Object.keys(edit).length > 0) {
       await this.request("POST", this.taskPath(id, "edit"), edit);
     }
-    if (changed.size === 0) return { task, changed: [] };
+    if (changed.size === 0) {
+      return { task: await this.receipt(current), changed: [] };
+    }
     return {
-      task: this.toTask(await this.requireShow(id)),
+      task: await this.receipt(await this.requireShow(id, true)),
       changed: [...changed],
     };
   }
@@ -1140,7 +1308,7 @@ export class FleetTasksStore implements Store {
       const ownLease =
         to !== "in_flight" ||
         (this.actor !== undefined && current.claim?.claimed_by === this.actor);
-      if (ownLease) return this.toTask(current);
+      if (ownLease) return this.receipt(current);
     }
 
     if (to === "in_flight") {
@@ -1151,7 +1319,7 @@ export class FleetTasksStore implements Store {
       );
       // Build the result from the claim response itself: its generation is
       // shown only once, so a failed re-read must not lose it.
-      return this.toTask({ ...current, task: body.task }, body.claim);
+      return this.receipt({ ...current, task: body.task }, body.claim);
     }
 
     if (to === "done") {
@@ -1173,8 +1341,9 @@ export class FleetTasksStore implements Store {
       if (opts.note) payload.reason = opts.note;
       if (opts.captainWords) payload.captain_words = opts.captainWords;
       if (this.claimGeneration) payload.generation = this.claimGeneration;
+      this.expectedHome(payload);
       await this.request("POST", this.taskPath(id, "done"), payload);
-      return this.toTask(await this.requireShow(id));
+      return this.receipt(await this.requireShow(id, true));
     }
 
     // to === "queued"
@@ -1188,7 +1357,7 @@ export class FleetTasksStore implements Store {
     if (this.claimGeneration) payload.generation = this.claimGeneration;
     if (opts.note) payload.reason = opts.note;
     await this.request("POST", this.taskPath(id, "release"), payload);
-    return this.toTask(await this.requireShow(id));
+    return this.receipt(await this.requireShow(id, true));
   }
 
   /**
@@ -1222,10 +1391,34 @@ export class FleetTasksStore implements Store {
     return claim;
   }
 
-  /** The create body; a row created in flight asks for the lease length. */
+  /**
+   * The create body; a row created in flight asks for the lease length, and a
+   * caller scoped to a home files the row there unless `--meta home=` names
+   * another.
+   */
   private createBody(input: TaskInput): Record<string, unknown> {
     const row = taskInputToRow(input);
+    const home = this.homeParam();
+    if (home && row.home === undefined) row.home = home;
+    // A home holds claims only on its own rows, so it never renews, closes or
+    // releases another home's work by a generation it kept.
+    if (
+      home &&
+      row.start_active === true &&
+      (storedHome(row.home) ?? MAIN_HOME) !== home
+    ) {
+      throw new AxiError(
+        `A row filed into home ${String(storedHome(row.home) ?? MAIN_HOME)} cannot be started from home ${home}`,
+        "VALIDATION_ERROR",
+        ["File it without --start; the home that holds it starts it"],
+      );
+    }
     return row.start_active === true ? this.withLease(row) : row;
+  }
+
+  /** The home every list and create names (checked when the store is built). */
+  private homeParam(): string | undefined {
+    return this.home;
   }
 
   /**
@@ -1238,11 +1431,20 @@ export class FleetTasksStore implements Store {
     return { ...payload, lease_minutes: validLeaseMinutes(this.leaseMinutes) };
   }
 
-  private async postDep(id: string, dep: Dep): Promise<void> {
-    await this.request("POST", this.taskPath(id, "deps"), {
-      depends_on_id: dep.id,
-      rel_type: DEP_TO_REL[dep.type],
-    });
+  private async postDep(
+    id: string,
+    dep: Dep,
+    home: string | undefined = this.home,
+  ): Promise<void> {
+    await this.request(
+      "POST",
+      this.taskPath(id, "deps"),
+      {
+        depends_on_id: dep.id,
+        rel_type: DEP_TO_REL[dep.type],
+      },
+      home,
+    );
   }
 
   async addDep(id: string, dep: Dep): Promise<boolean> {
