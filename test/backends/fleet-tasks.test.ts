@@ -2213,11 +2213,91 @@ describe("fleet-tasks homes", () => {
     expect(stub.rows.get("over-1")?.home).toBeNull();
     await addCommand(["any-1", "no home"], homeCtx(undefined));
     expect(stub.writes().at(-1)?.body).not.toHaveProperty("home");
-    // show is by id, whatever the caller's home, and carries the row's home
-    const shown = JSON.parse(
-      await showCommand(["mate-1", "--json"], homeCtx("main")),
+    // show by id sees only this home's row, unless --any-home, and an
+    // unscoped store sees every home's; each carries the row's home
+    await expect(
+      showCommand(["mate-1", "--json"], homeCtx("main")),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    for (const [args, ctx] of [
+      [["mate-1", "--json", "--any-home"], homeCtx("main")],
+      [["mate-1", "--json"], homeCtx(undefined)],
+      [["mate-1", "--json"], homeCtx("secondmate")],
+    ] as const) {
+      const shown = JSON.parse(await showCommand([...args], ctx));
+      expect(shown.task.meta.home).toBe("secondmate");
+    }
+  });
+
+  it("acts by id only on its own home's row, refusing another home's before any write", async () => {
+    seed();
+    stub.role = "superuser";
+    stub.row({
+      id: "mate-call",
+      lane: "scheduled",
+      kind: "task",
+      owner: "arjun",
+      home: "secondmate",
+      wake_at: "2026-12-20T17:00:00.000Z",
+    });
+    const dir = mkdtempSync(join(tmpdir(), "tasks-axi-homes-"));
+    const words = join(dir, "words.txt");
+    writeFileSync(words, "Ship it.\n");
+    const main = homeCtx("main");
+    const attempts: (() => Promise<unknown>)[] = [
+      () => startCommand(["mate-1"], main),
+      () => doneCommand(["mate-1"], main),
+      () => main.store.transition("mate-1", "queued"),
+      () => updateCommand(["mate-1", "--title", "renamed"], main),
+      () => updateCommand(["mate-1", "--meta", "home=main"], main),
+      () => holdCommand(["mate-1", "--reason", "wait"], main),
+      () => unholdCommand(["mate-1"], main),
+      () => blockCommand(["mate-1", "--by", "main-1"], main),
+      () =>
+        answerCommand(
+          ["mate-call", "--words-file", words, "--decision", "Ship"],
+          main,
+        ),
+    ];
+    for (const attempt of attempts) {
+      stub.requests.length = 0;
+      await expect(attempt()).rejects.toMatchObject({ code: "NOT_FOUND" });
+      expect(stub.requests.filter((r) => r.method === "POST")).toEqual([]);
+    }
+    // The home that holds the row acts on it, and its closes and answers
+    // name that home, so a row moved meanwhile is refused by the store.
+    const mate = homeCtx("secondmate");
+    await doneCommand(["mate-1"], mate);
+    await answerCommand(
+      ["mate-call", "--words-file", words, "--decision", "Ship"],
+      mate,
     );
-    expect(shown.task.meta.home).toBe("secondmate");
+    const named = stub.requests.filter(
+      (r) => r.method === "POST" && /\/(done|answer)$/.test(r.url),
+    );
+    expect(named.map((r) => r.body?.expected_home)).toEqual([
+      "secondmate",
+      "secondmate",
+    ]);
+  });
+
+  it("checks a blocker and mints an id in every home", async () => {
+    seed();
+    const main = homeCtx("main");
+    await blockCommand(["main-1", "--by", "mate-1"], main);
+    expect(stub.deps).toContainEqual(
+      expect.objectContaining({ task_id: "main-1", depends_on_id: "mate-1" }),
+    );
+    await addCommand(["main-3", "blocked", "--blocked-by", "mate-1"], main);
+    expect(stub.rows.get("main-3")).toBeDefined();
+    // A store has one id space: an id another home holds is not minted again.
+    const mint = async (ctx: TasksContext) =>
+      JSON.parse(await addCommand(["Pick a host", "--mint", "--json"], ctx))
+        .task.id as string;
+    const taken = await mint(homeCtx("secondmate"));
+    const fresh = await mint(main);
+    expect(fresh).not.toBe(taken);
+    expect(stub.rows.get(taken)?.home).toBe("secondmate");
+    expect(stub.rows.get(fresh)?.home).toBeNull();
   });
 
   it("hands a row to another home with one edit, and back", async () => {
@@ -2233,7 +2313,14 @@ describe("fleet-tasks homes", () => {
     expect(edits.at(-1)?.body).toEqual({ home: "secondmate" });
     expect(await ids(homeCtx("main"))).toEqual(["main-done"]);
     expect(await ids(homeCtx("secondmate"))).toContain("main-1");
-    await updateCommand(["main-1", "--meta", "home=main"], homeCtx("main"));
+    // Once moved, the row is the receiving home's to hand back.
+    await expect(
+      updateCommand(["main-1", "--meta", "home=main"], homeCtx("main")),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await updateCommand(
+      ["main-1", "--meta", "home=main"],
+      homeCtx("secondmate"),
+    );
     expect(await ids(homeCtx("main"))).toEqual(["main-1", "main-done"]);
   });
 
@@ -2253,7 +2340,10 @@ describe("fleet-tasks homes", () => {
   it("hands a row to main twice with one edit: main is the stored null", async () => {
     seed();
     stub.role = "superuser";
-    await updateCommand(["mate-1", "--meta", "home=main"], homeCtx("main"));
+    await updateCommand(
+      ["mate-1", "--meta", "home=main"],
+      homeCtx("secondmate"),
+    );
     expect(stub.rows.get("mate-1")?.home).toBeNull();
     const edits = () =>
       stub.requests.filter(
@@ -2295,18 +2385,18 @@ describe("fleet-tasks homes", () => {
     expect(await readyCommand([], homeCtx("main"))).toContain("work");
   });
 
-  it("reads another home's row again by id for a block receipt", async () => {
+  it("blocks its own row by another home's blocker, with a receipt", async () => {
     seed();
     const out = JSON.parse(
       await blockCommand(
-        ["mate-1", "--by", "main-1", "--json"],
+        ["main-1", "--by", "mate-1", "--json"],
         homeCtx("main"),
       ),
     );
     expect(out.ok).toBe(true);
-    expect(out.task.id).toBe("mate-1");
+    expect(out.task.id).toBe("main-1");
     expect(out.task.blocked).toBe(true);
-    expect(out.task.blocked_by).toEqual(["main-1"]);
+    expect(out.task.blocked_by).toEqual(["mate-1"]);
   });
 
   it("names the home in the help of list, ready and add", () => {

@@ -80,11 +80,13 @@ examples:
   tasks-axi list --repo no-mistakes --fields blocked_by,created
   tasks-axi list --blocked`;
 
-export const SHOW_HELP = `usage: tasks-axi show <id> [--full] [--json]
+export const SHOW_HELP = `usage: tasks-axi show <id> [--full] [--json] [--any-home]
 aliases: view
 flags:
   --full   show the whole body
   --json   print {task} with the task in full
+  --any-home   on fleet-tasks, read the task whatever TASKS_AXI_FLEET_TASKS_HOME
+               holds it (by id, a home otherwise sees only its own tasks)
 examples:
   tasks-axi show homemux-h7
   tasks-axi show homemux-h7 --full`;
@@ -177,7 +179,8 @@ async function requireExistingBlockers(
 ): Promise<void> {
   for (const dep of deps) {
     if (dep.type !== "blocked-by") continue;
-    if (await store.get(dep.id)) continue;
+    // A blocker may live in any home: it blocks wherever it is.
+    if (await store.get(dep.id, { anyHome: true })) continue;
     throw new AxiError(`blocker "${dep.id}" not found`, "VALIDATION_ERROR", [
       "Create the blocker task first, or choose an existing task id",
     ]);
@@ -281,13 +284,14 @@ async function mintAvailableId(
   title: string,
   prefix?: string,
 ): Promise<string> {
+  // An id is one per store, whatever home holds it.
   const first = mintId(title, prefix);
-  if (!(await store.get(first))) return first;
+  if (!(await store.get(first, { anyHome: true }))) return first;
 
   for (const suffix of MINT_SUFFIXES) {
     const candidate = mintIdForSuffix(title, suffix, prefix);
     if (candidate === first) continue;
-    if (!(await store.get(candidate))) return candidate;
+    if (!(await store.get(candidate, { anyHome: true }))) return candidate;
   }
 
   throw new AxiError("Could not mint a unique id for this title", "CONFLICT", [
@@ -548,10 +552,11 @@ export async function showCommand(
   const args = [...rawArgs];
   const full = takeBoolFlag(args, "--full");
   const json = takeBoolFlag(args, "--json");
+  const anyHome = takeBoolFlag(args, "--any-home");
   const positionals = requirePositionals(args, 1, 1, SHOW_HELP.split("\n")[0]);
   const id = requireId(positionals[0], "id");
 
-  const task = await store.get(id);
+  const task = await store.get(id, { anyHome });
   if (!task) throw notFound(id, { globals: context?.suggestionGlobals });
 
   const all = (await store.list({})).items;

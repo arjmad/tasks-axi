@@ -18,7 +18,12 @@ import type {
 import { HOLD_KINDS } from "../model.js";
 import type { PublicFollowupMutation } from "../public-followup.js";
 import { PR_URL_EXPECTED } from "../pr-url.js";
-import type { Capabilities, CaptainAnswer, Store } from "../store.js";
+import type {
+  Capabilities,
+  CaptainAnswer,
+  GetOptions,
+  Store,
+} from "../store.js";
 import { deriveLinks } from "./markdown-grammar.js";
 
 /**
@@ -124,6 +129,8 @@ interface FtRow {
   created_at?: string | null;
   updated_at?: string | null;
   closed_at?: string | null;
+  /** The secondmate home that holds the row; null (or absent) is the main home. */
+  home?: string | null;
   blocked_by?: string[];
   claim?: FtClaim | null;
   [key: string]: unknown;
@@ -211,6 +218,9 @@ const META_EDITS = [
 /** A firstmate home as Fleet Tasks takes one: `main` or a secondmate's id. */
 const HOME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
+/** The main home's name; the store keeps it as a null `home`. */
+const MAIN_HOME = "main";
+
 /**
  * The configured home, refused when the store is built, before any request:
  * a malformed one would otherwise read every home on a list, and a by-id
@@ -231,7 +241,7 @@ function validHome(home: string): string {
 
 /** A `home` edit as the store keeps it: the main home is null. */
 function storedHome(value: unknown): unknown {
-  return value === "main" ? null : value;
+  return value === MAIN_HOME ? null : value;
 }
 
 const DEP_TO_REL: Record<DepType, string> = {
@@ -719,8 +729,12 @@ export class FleetTasksStore implements Store {
       }
       payload.wake_at = new Date(`${answer.until}T00:00:00`).toISOString();
     }
+    this.expectedHome(payload);
     await this.request("POST", this.taskPath(id, "answer"), payload);
-    return { task: this.toTask(await this.requireShow(id)), already: false };
+    return {
+      task: this.toTask(await this.requireShow(id, true)),
+      already: false,
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -814,12 +828,39 @@ export class FleetTasksStore implements Store {
     }
   }
 
-  private async requireShow(id: string): Promise<FtShow> {
+  /**
+   * Whether this store's home holds the row: always, unscoped. A store scoped
+   * to a home reads, writes and dispatches by id only its own rows, so a row
+   * another home holds is answered as absent; only a blocker check, a
+   * receipt after a write and `show --any-home` read past it.
+   */
+  private holds(row: FtRow): boolean {
+    return this.home === undefined || (row.home ?? MAIN_HOME) === this.home;
+  }
+
+  /**
+   * The row by id, refused as absent when another home holds it unless
+   * `anyHome` (a write already checked it, and its re-read may find it moved
+   * on, as a home edit does).
+   */
+  private async requireShow(id: string, anyHome = false): Promise<FtShow> {
     const shown = await this.show(id);
     if (!shown) {
       throw new AxiError(`Task "${id}" not found in Fleet Tasks`, "NOT_FOUND");
     }
+    if (!anyHome && !this.holds(shown.task)) {
+      throw new AxiError(
+        `Task "${id}" is in home ${shown.task.home ?? MAIN_HOME}'s backlog, not this home's (${this.home})`,
+        "NOT_FOUND",
+        [`Act on it from home ${shown.task.home ?? MAIN_HOME}, which holds it`],
+      );
+    }
     return shown;
+  }
+
+  /** A write's own view of the home it was made from, checked by the store. */
+  private expectedHome(payload: Record<string, unknown>): void {
+    if (this.home !== undefined) payload.expected_home = this.home;
   }
 
   private toTask(shown: FtShow, claim?: FtClaim | null): Task {
@@ -874,9 +915,9 @@ export class FleetTasksStore implements Store {
   // Store
   // -------------------------------------------------------------------------
 
-  async get(id: string): Promise<Task | null> {
+  async get(id: string, opts: GetOptions = {}): Promise<Task | null> {
     const shown = await this.show(id);
-    if (!shown) return null;
+    if (!shown || (!opts.anyHome && !this.holds(shown.task))) return null;
     const task = this.toTask(shown);
     if (this.home !== undefined) await this.markOpenBlockers(task);
     return task;
@@ -958,7 +999,7 @@ export class FleetTasksStore implements Store {
     // start-active claim's one-time generation.
     let shown: FtShow;
     try {
-      shown = await this.requireShow(input.id);
+      shown = await this.requireShow(input.id, true);
     } catch (err) {
       if (!body.claim) throw err;
       shown = {
@@ -1075,6 +1116,7 @@ export class FleetTasksStore implements Store {
     if (patch.hold !== undefined) {
       move = this.holdMove(row, task, patch.hold);
       if (move && patch.captainWords) move.captain_words = patch.captainWords;
+      if (move) this.expectedHome(move);
       if (move) {
         const placement = patch.hold ? holdPlacement(patch.hold) : undefined;
         const options = optionsWithHold(
@@ -1114,7 +1156,7 @@ export class FleetTasksStore implements Store {
     }
     if (changed.size === 0) return { task, changed: [] };
     return {
-      task: this.toTask(await this.requireShow(id)),
+      task: this.toTask(await this.requireShow(id, true)),
       changed: [...changed],
     };
   }
@@ -1239,8 +1281,9 @@ export class FleetTasksStore implements Store {
       if (opts.note) payload.reason = opts.note;
       if (opts.captainWords) payload.captain_words = opts.captainWords;
       if (this.claimGeneration) payload.generation = this.claimGeneration;
+      this.expectedHome(payload);
       await this.request("POST", this.taskPath(id, "done"), payload);
-      return this.toTask(await this.requireShow(id));
+      return this.toTask(await this.requireShow(id, true));
     }
 
     // to === "queued"
@@ -1254,7 +1297,7 @@ export class FleetTasksStore implements Store {
     if (this.claimGeneration) payload.generation = this.claimGeneration;
     if (opts.note) payload.reason = opts.note;
     await this.request("POST", this.taskPath(id, "release"), payload);
-    return this.toTask(await this.requireShow(id));
+    return this.toTask(await this.requireShow(id, true));
   }
 
   /**

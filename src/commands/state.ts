@@ -446,7 +446,8 @@ function sameHold(left: Hold | undefined, right: Hold | undefined): boolean {
 }
 
 async function requireExistingBlocker(store: Store, id: string): Promise<void> {
-  if (await store.get(id)) return;
+  // A blocker may live in any home: it blocks wherever it is.
+  if (await store.get(id, { anyHome: true })) return;
   throw new AxiError(`blocker "${id}" not found`, "VALIDATION_ERROR", [
     "Create the blocker task first, or choose an existing task id",
   ]);

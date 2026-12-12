@@ -78,6 +78,15 @@ export interface PruneResult {
   ids: string[];
 }
 
+export interface GetOptions {
+  /**
+   * Read the task whatever home holds it. A backend scoped to one home
+   * (fleet-tasks with TASKS_AXI_FLEET_TASKS_HOME) otherwise answers another
+   * home's task as absent; every other backend ignores it.
+   */
+  anyHome?: boolean;
+}
+
 /**
  * The single narrow seam every backend implements (report §8). The CLI layer
  * (arg parsing, TOON rendering, suggestions, help) never knows which backend
@@ -94,7 +103,7 @@ export interface Store {
 
   // CRUD
   create(input: TaskInput): Promise<Task>;
-  get(id: string): Promise<Task | null>;
+  get(id: string, opts?: GetOptions): Promise<Task | null>;
   /** Apply a patch and report which fields actually changed. */
   update(id: string, patch: TaskPatch): Promise<TaskUpdateResult>;
   remove(id: string): Promise<Task>;
