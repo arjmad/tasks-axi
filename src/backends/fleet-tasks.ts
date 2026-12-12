@@ -777,16 +777,38 @@ export class FleetTasksStore implements Store {
       throw new AxiError(
         `Task "${id}" is not an open captain call`,
         "VALIDATION_ERROR",
-        [`Close it with \`tasks-axi done ${id}\``],
+        [
+          current.task.kind === "idea"
+            ? `An idea stays his build or skip: close it with \`tasks-axi done ${id} --words-file <his words>\``
+            : `Close it with \`tasks-axi done ${id}\``,
+        ],
       );
     }
     const payload: Record<string, unknown> = {
       evidence: { kind: evidence.kind, source: evidence.source },
     };
     this.expectedHome(payload);
-    await this.request("POST", this.taskPath(id, "evidence-close"), payload);
+    let body: { task: FtRow };
+    try {
+      body = await this.request<{ task: FtRow }>(
+        "POST",
+        this.taskPath(id, "evidence-close"),
+        payload,
+      );
+    } catch (err) {
+      // Another run closed it first: on the same evidence this close is done.
+      if (err instanceof AxiError && err.code === "CONFLICT") {
+        const now = await this.requireShow(id, true);
+        if (evidenceApplied(now.task, evidence)) {
+          return { task: await this.receipt(now), already: true };
+        }
+      }
+      throw err;
+    }
+    // Build the receipt from the close's own response, so a failed re-read
+    // never hides a close the store already took.
     return {
-      task: await this.receipt(await this.requireShow(id, true)),
+      task: await this.receipt({ ...current, task: body.task, claim: null }),
       already: false,
     };
   }

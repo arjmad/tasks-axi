@@ -106,6 +106,10 @@ class StubFleetTasks {
   failGetsAfterClaim = false;
   /** Set failGets as soon as a create succeeds. */
   failGetsAfterCreate = false;
+  /** Set failGets as soon as an evidence close succeeds. */
+  failGetsAfterEvidenceClose = false;
+  /** Close the row on the request's own evidence, then answer 409, as when another run closed it first. */
+  evidenceCloseRace = false;
   /** Send headers and part of the body, then stall. */
   stallBody = false;
   /** Fail every POST /deps with a 500 while set. */
@@ -404,6 +408,10 @@ class StubFleetTasks {
         ...(row.proof_json ?? {}),
         evidence: { kind: evidence.kind, source, recorded_by: "tester" },
       };
+      if (this.evidenceCloseRace) {
+        return fail(409, "already_closed", `task ${row.id} is already done`);
+      }
+      if (this.failGetsAfterEvidenceClose) this.failGets = true;
       return send(200, { task: row });
     }
     if (action === "lane") {
@@ -2176,6 +2184,7 @@ describe("fleet-tasks evidence closes", () => {
       ["c-1", "--evidence", "pr-merged"],
       ["c-1", "--evidence", "mate-answer", "--source", "   "],
       ["c-1", "--evidence", "mate-answer", "--source", "a\nb"],
+      ["c-1", "--evidence", "pr-merged", "--source", `${PR}\n`],
       ["c-1", "--evidence", "mate-answer", "--source", "x".repeat(1001)],
       ["c-1", "--evidence", "pr-merged", "--source", "merged yesterday"],
     ]) {
@@ -2185,6 +2194,40 @@ describe("fleet-tasks evidence closes", () => {
     }
     expect(stub.requests.filter((r) => r.method === "POST")).toEqual([]);
     expect(stub.rows.get("c-1")?.lane).toBe("captain");
+  });
+
+  it("takes a close another run made first on the same evidence as already done", async () => {
+    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
+    stub.evidenceCloseRace = true;
+    const out = await evidenceCloseCommand(
+      ["c-1", "--evidence", "pr-merged", "--source", PR],
+      ctxFor(),
+    );
+    expect(out).toContain("already closed on pr-merged");
+  });
+
+  it("reports a close the store took even when the read after it fails", async () => {
+    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
+    stub.failGetsAfterEvidenceClose = true;
+    const store = ctxFor().store;
+    const { task, already } = await store.closeOnEvidence!("c-1", {
+      kind: "pr-merged",
+      source: PR,
+    });
+    expect(already).toBe(false);
+    expect(task.state).toBe("done");
+  });
+
+  it("names done --words-file, not a bare done, when the row is an idea", async () => {
+    stub.row({ id: "i-1", lane: "captain", kind: "idea", owner: "arjun" });
+    await expect(
+      evidenceCloseCommand(
+        ["i-1", "--evidence", "recorded-answer", "--source", "x"],
+        ctxFor(),
+      ),
+    ).rejects.toMatchObject({
+      suggestions: [expect.stringContaining("done i-1 --words-file")],
+    });
   });
 
   it("refuses a row that is not an open captain call, an idea, or a closed call", async () => {

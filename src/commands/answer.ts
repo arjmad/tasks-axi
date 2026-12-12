@@ -125,7 +125,7 @@ Close an open captain call on recorded evidence, without the captain's words.
 The evidence is the record that settled the call, never a summary of what he
 might say: his answer recorded elsewhere, a secondmate's settled answer to the
 call this row mirrors, or the merge of the PR the call waited on. Every other
-close of a captain call still needs his words (answer, or done --words-file).
+close of a captain call still needs his words, relayed with answer.
 The backend must record evidence closes (fleet-tasks); a markdown backlog
 closes a captain hold with done.
 flags:
@@ -168,6 +168,9 @@ export async function evidenceCloseCommand(
       [`Name one of: ${EVIDENCE_KINDS.join(", ")}`],
     );
   }
+  if (/[\r\n]/.test(sourceFlag ?? "")) {
+    throw new AxiError("--source must be one line", "VALIDATION_ERROR");
+  }
   const source = (sourceFlag ?? "").trim();
   if (source === "") {
     throw new AxiError(
@@ -175,9 +178,6 @@ export async function evidenceCloseCommand(
       "VALIDATION_ERROR",
       ["Name where the evidence is recorded: a URL, a record or a call key"],
     );
-  }
-  if (/[\r\n]/.test(source)) {
-    throw new AxiError("--source must be one line", "VALIDATION_ERROR");
   }
   if (source.length > EVIDENCE_SOURCE_MAX) {
     throw new AxiError(
