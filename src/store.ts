@@ -19,6 +19,8 @@ import type {
 export interface Capabilities {
   /** Backend identifier, e.g. "markdown". */
   backend: string;
+  /** Configured dispatch home, if this backend scopes its reads. */
+  home?: string;
   deps: boolean;
   prune: boolean;
   /** Can it delete a task outright (`rm`, and the source side of `mv`)? */

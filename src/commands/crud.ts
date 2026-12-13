@@ -368,6 +368,15 @@ export async function addCommand(
   if (deps.some((dep) => dep.id === id)) {
     throw new AxiError("A task cannot block itself", "VALIDATION_ERROR");
   }
+  const ownHome = store.capabilities().home;
+  const elsewhere =
+    typeof meta?.home === "string" && homeName(meta.home) !== ownHome;
+  if (start && ownHome && elsewhere) {
+    throw new AxiError(
+      "Only the receiving home can start this task",
+      "VALIDATION_ERROR",
+    );
+  }
   await requireExistingBlockers(store, deps);
   const links = parseLinks(pr, report);
 
@@ -404,10 +413,10 @@ export async function addCommand(
           existing,
           all,
           false,
-          target === undefined ? showFullTextHint(existing) : undefined,
+          elsewhere ? undefined : showFullTextHint(existing),
         ),
         suggestions:
-          existing.kind === "public-followup" || target !== undefined
+          existing.kind === "public-followup" || elsewhere
             ? []
             : getSuggestions({
                 action: "add",
@@ -437,7 +446,6 @@ export async function addCommand(
   const task = await store.create(input);
   const all = await listAfterWrite(store, task);
   // a row filed into a named home is that home's to start and show
-  const elsewhere = typeof meta?.home === "string";
   return renderMutation({
     json,
     confirm: `added ${id}${addAttrs(task)} -> ${stateLabel(task.state)}${claimNote(task)}`,
@@ -588,7 +596,10 @@ export async function showCommand(
   const task = await store.get(id, { anyHome });
   if (!task) throw notFound(id, { globals: context?.suggestionGlobals });
 
-  const all = (await store.list({})).items;
+  const all =
+    anyHome && store.capabilities().home
+      ? [task]
+      : (await store.list({})).items;
   const isBlocked = blockedIds(all).has(id);
   if (json) return renderJson({ task: taskToJson(task, all) });
 
@@ -685,7 +696,8 @@ export async function updateCommand(
   // a row handed to another home is read there, so no hint names a
   // follow-up this home could run
   const moved = !already && meta?.home !== undefined;
-  const all = (await store.list({})).items;
+  const all =
+    moved && store.capabilities().home ? [task] : (await store.list({})).items;
   return renderMutation({
     json,
     confirm: already
