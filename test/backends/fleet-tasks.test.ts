@@ -106,6 +106,7 @@ class StubFleetTasks {
   failGetsAfterClaim = false;
   /** Set failGets as soon as a create succeeds. */
   failGetsAfterCreate = false;
+  failGetsAfterEdit = false;
   /** Set failGets as soon as an evidence close succeeds. */
   failGetsAfterEvidenceClose = false;
   /** Close the row on the request's own evidence, then answer 409, as when another run closed it first. */
@@ -250,7 +251,10 @@ class StubFleetTasks {
       return send(200, { count: tasks.length, tasks });
     }
 
-    if (req.method === "POST" && parts.length === 2) {
+    if (
+      req.method === "POST" &&
+      (parts.length === 2 || url.pathname === "/api/tasks/blocked")
+    ) {
       const input = body ?? {};
       const id = String(input.id);
       if (this.rows.has(id))
@@ -284,6 +288,15 @@ class StubFleetTasks {
           id,
           String(req.headers["x-fleet-actor"] ?? "operator"),
         );
+      }
+      if (url.pathname === "/api/tasks/blocked") {
+        for (const dep of input.initial_blockers as string[]) {
+          this.deps.push({
+            task_id: id,
+            depends_on_id: dep,
+            rel_type: "blocks",
+          });
+        }
       }
       if (this.failGetsAfterCreate) this.failGets = true;
       return send(201, { task: row, claim, deduped: false });
@@ -341,6 +354,7 @@ class StubFleetTasks {
           (row as unknown as Record<string, unknown>)[key] = edit[key];
       }
       if ("home" in edit) row.home = stubHome(edit.home);
+      if (this.failGetsAfterEdit) this.failGets = true;
       return send(200, { task: row });
     }
 
@@ -385,12 +399,23 @@ class StubFleetTasks {
         return fail(403, "captain_only", "captain or superuser authority");
       }
       if (["done", "dropped"].includes(row.lane)) {
-        return fail(409, "already_closed", `task ${row.id} is already ${row.lane}`);
+        return fail(
+          409,
+          "already_closed",
+          `task ${row.id} is already ${row.lane}`,
+        );
       }
       if (!isStubCaptainRow(row) || row.kind === "idea") {
-        return fail(409, "not_captain_call", `task ${row.id} is not an open captain call`);
+        return fail(
+          409,
+          "not_captain_call",
+          `task ${row.id} is not an open captain call`,
+        );
       }
-      const evidence = (input.evidence ?? {}) as { kind?: unknown; source?: unknown };
+      const evidence = (input.evidence ?? {}) as {
+        kind?: unknown;
+        source?: unknown;
+      };
       if (
         !["recorded-answer", "mate-answer", "pr-merged"].includes(
           String(evidence.kind),
@@ -398,9 +423,14 @@ class StubFleetTasks {
       ) {
         return fail(400, "invalid_evidence_kind", "unknown evidence kind");
       }
-      const source = typeof evidence.source === "string" ? evidence.source.trim() : "";
+      const source =
+        typeof evidence.source === "string" ? evidence.source.trim() : "";
       if (!source) {
-        return fail(400, "evidence_source_required", "evidence.source required");
+        return fail(
+          400,
+          "evidence_source_required",
+          "evidence.source required",
+        );
       }
       row.lane = "done";
       row.closed_at = localNoon("2026-12-10");
@@ -2146,9 +2176,9 @@ describe("fleet-tasks evidence closes", () => {
       expect(out.action).toBe("evidence-close");
       expect(out.evidence).toEqual({ kind, source });
       expect(out.task.state).toBe("done");
-      const shown = JSON.parse(
-        await showCommand([id, "--json"], ctxFor()),
-      ) as { task: { meta: { proof_json: Record<string, unknown> } } };
+      const shown = JSON.parse(await showCommand([id, "--json"], ctxFor())) as {
+        task: { meta: { proof_json: Record<string, unknown> } };
+      };
       expect(shown.task.meta.proof_json.evidence).toMatchObject({
         kind,
         source,
@@ -2188,9 +2218,9 @@ describe("fleet-tasks evidence closes", () => {
       ["c-1", "--evidence", "mate-answer", "--source", "x".repeat(1001)],
       ["c-1", "--evidence", "pr-merged", "--source", "merged yesterday"],
     ]) {
-      await expect(evidenceCloseCommand(args, ctxFor())).rejects.toMatchObject(
-        { code: "VALIDATION_ERROR" },
-      );
+      await expect(evidenceCloseCommand(args, ctxFor())).rejects.toMatchObject({
+        code: "VALIDATION_ERROR",
+      });
     }
     expect(stub.requests.filter((r) => r.method === "POST")).toEqual([]);
     expect(stub.rows.get("c-1")?.lane).toBe("captain");
@@ -2526,8 +2556,19 @@ describe("fleet-tasks homes", () => {
       stub.requests.find((r) => r.method === "POST" && r.url === path)?.headers[
         "x-fleet-expected-home"
       ];
-    expect(sent("/api/tasks")).toBe("main");
-    expect(sent("/api/tasks/far-3/deps")).toBe("secondmate");
+    expect(sent("/api/tasks/blocked")).toBe("main");
+    expect(stub.requests.filter((r) => r.method === "POST")).toHaveLength(1);
+    expect(stub.deps).toContainEqual({
+      task_id: "far-3",
+      depends_on_id: "main-1",
+      rel_type: "blocks",
+    });
+    await expect(
+      addCommand(
+        ["far-3", "Far", "--start", "--meta", "home=secondmate"],
+        main,
+      ),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
     expect(stub.requests.every((r) => r.headers["x-fleet-expected-home"])).toBe(
       true,
     );
@@ -2540,6 +2581,25 @@ describe("fleet-tasks homes", () => {
     expect(fresh).not.toBe(taken);
     expect(stub.rows.get(taken)?.home).toBe("secondmate");
     expect(stub.rows.get(fresh)?.home).toBeNull();
+  });
+
+  it("reads across homes without a list and keeps a confirmed transfer when reads fail", async () => {
+    seed();
+    stub.role = "superuser";
+    const main = homeCtx("main");
+    await showCommand(["mate-1", "--any-home", "--json"], main);
+    expect(stub.requests.some((r) => r.url.startsWith("/api/tasks?"))).toBe(
+      false,
+    );
+    stub.failGetsAfterEdit = true;
+    const result = JSON.parse(
+      await updateCommand(
+        ["main-1", "--meta", "home=secondmate", "--json"],
+        main,
+      ),
+    );
+    expect(result.task.meta.home).toBe("secondmate");
+    expect(stub.failGets).toBe(true);
   });
 
   it("hands a row to another home with one edit, and back", async () => {

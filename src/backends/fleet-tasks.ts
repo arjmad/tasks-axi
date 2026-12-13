@@ -682,6 +682,7 @@ export class FleetTasksStore implements Store {
   capabilities(): Capabilities {
     return {
       backend: FLEET_TASKS_BACKEND,
+      ...(this.home ? { home: this.home } : {}),
       deps: true,
       prune: false,
       remove: false,
@@ -1065,27 +1066,40 @@ export class FleetTasksStore implements Store {
     if (input.public_followup) {
       throw unsupported("public follow-ups", FLEET_TASKS_BACKEND);
     }
+    const payload = this.createBody(input);
+    const deps = input.deps ?? [];
+    // Never expose a row to another dispatcher before its blockers are linked.
+    // The dedicated route fails closed if the server predates atomic filing.
+    const atomic =
+      (this.home !== undefined || payload.home !== undefined) &&
+      deps.some((d) => d.type === "blocked-by");
+    if (atomic)
+      payload.initial_blockers = deps
+        .filter((d) => d.type === "blocked-by")
+        .map((d) => d.id);
     const body = await this.request<{
       task: FtRow;
       claim?: FtClaim | null;
       deduped?: boolean;
-    }>("POST", "/api/tasks", this.createBody(input));
+    }>("POST", atomic ? "/api/tasks/blocked" : "/api/tasks", payload);
     if (body.deduped && body.task.id !== input.id) {
       throw new AxiError(
         `Fleet Tasks folded "${input.id}" into open task "${body.task.id}" by dedupe_key`,
         "CONFLICT",
-        [`Run \`tasks-axi show ${body.task.id}\``],
+        [`Run \`tasks-axi show ${body.task.id} --any-home\``],
       );
     }
-    const deps = input.deps ?? [];
+    const remaining = atomic
+      ? deps.filter((d) => d.type !== "blocked-by")
+      : deps;
     // its links are written as the home the row was filed into
     const filedHome =
       this.home === undefined ? undefined : (body.task.home ?? MAIN_HOME);
-    for (const [index, dep] of deps.entries()) {
+    for (const [index, dep] of remaining.entries()) {
       try {
         await this.postDep(input.id, dep, filedHome);
       } catch (err) {
-        const missing = deps.slice(index).map((d) => d.id);
+        const missing = remaining.slice(index).map((d) => d.id);
         const cause = err instanceof Error ? err.message : String(err);
         const claimed = body.claim?.generation
           ? ` (claim ${body.claim.generation})`
@@ -1286,7 +1300,19 @@ export class FleetTasksStore implements Store {
       await this.request("POST", this.taskPath(id, "lane"), move);
     }
     if (Object.keys(edit).length > 0) {
-      await this.request("POST", this.taskPath(id, "edit"), edit);
+      const result = await this.request<{ task: FtRow }>(
+        "POST",
+        this.taskPath(id, "edit"),
+        edit,
+      );
+      // The edit response is a receipt from the transaction. The old home
+      // may no longer be able to read the row after a successful handoff.
+      if ("home" in edit && result.task) {
+        return {
+          task: await this.receipt({ ...current, task: result.task }),
+          changed: [...changed],
+        };
+      }
     }
     if (changed.size === 0) {
       return { task: await this.receipt(current), changed: [] };
