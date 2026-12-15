@@ -107,6 +107,8 @@ class StubFleetTasks {
   /** Set failGets as soon as a create succeeds. */
   failGetsAfterCreate = false;
   failGetsAfterEdit = false;
+  /** Another writer's change, landing between a caller's read and its edit. */
+  beforeEdit: ((row: StubRow) => void) | undefined;
   /** Set failGets as soon as an evidence close succeeds. */
   failGetsAfterEvidenceClose = false;
   /** Close the row on the request's own evidence, then answer 409, as when another run closed it first. */
@@ -325,6 +327,10 @@ class StubFleetTasks {
         );
       }
       const edit = { ...(body ?? {}) };
+      if (this.beforeEdit) this.beforeEdit(row);
+      if (edit.expected_lane && edit.expected_lane !== row.lane) {
+        return fail(409, "lane_mismatch", `task ${row.id} is in ${row.lane}`);
+      }
       // Apps keeps its own wake_lane through an edit that does not name it.
       const curOpts = row.options_json;
       if (
@@ -1595,6 +1601,69 @@ describe("fleet-tasks edits and holds", () => {
       reason: "his call",
       kind: "captain",
     });
+  });
+
+  it("keeps an intake hold in the inbox lane and brings a parked one back", async () => {
+    stub.role = "superuser";
+    const reason = "intake: waits for the Monday triage, call: pick one";
+    const hold = (id: string, ...extra: string[]) =>
+      holdCommand(
+        [id, "--reason", reason, "--kind", "external", ...extra],
+        ctxFor(),
+      );
+    stub.row({ id: "a-1", lane: "inbox", kind: "idea" });
+    await hold("a-1");
+    expect(
+      stub.requests
+        .filter((r) => r.method === "POST")
+        .map((r) => [r.url, r.body]),
+    ).toEqual([
+      // One write: the store checks the lane and records the note together.
+      [
+        "/api/tasks/a-1/edit",
+        { options_json: { note: reason }, expected_lane: "inbox" },
+      ],
+    ]);
+    const again = await hold("a-1");
+    expect(again).toContain("already held");
+
+    // A row triaged to ready, or that an older build parked, goes to inbox.
+    stub.row({ id: "b-1", lane: "ready", kind: "noticed" });
+    stub.row({
+      id: "c-1",
+      lane: "parked",
+      kind: "idea",
+      options_json: { note: reason, hold_kind: "external" },
+    });
+    await hold("b-1");
+    await hold("c-1");
+    const store = ctxFor().store;
+    for (const id of ["a-1", "b-1", "c-1"]) {
+      const task = await store.get(id);
+      expect(task?.meta?.lane).toBe("inbox");
+      expect(task?.hold).toEqual({ reason, kind: "external" });
+    }
+
+    // A vendor hold that lands after the read keeps its lane and its reason.
+    stub.row({ id: "f-1", lane: "inbox", kind: "idea" });
+    stub.beforeEdit = (row) => {
+      row.lane = "scheduled";
+      row.options_json = { note: "vendor", hold_kind: "external" };
+    };
+    await expect(hold("f-1")).rejects.toThrow(/scheduled/);
+    stub.beforeEdit = undefined;
+    expect((await store.get("f-1"))?.hold?.reason).toBe("vendor");
+
+    // Only the undated intake hold belongs there.
+    stub.row({ id: "d-1", lane: "inbox", kind: "noticed" });
+    stub.row({ id: "e-1", lane: "inbox", kind: "noticed" });
+    await hold("d-1", "--until", "2099-01-01");
+    await holdCommand(
+      ["e-1", "--reason", "waits on the vendor", "--kind", "external"],
+      ctxFor(),
+    );
+    expect((await store.get("d-1"))?.meta?.lane).toBe("scheduled");
+    expect((await store.get("e-1"))?.meta?.lane).toBe("parked");
   });
 
   it("unholds a parked or inbox row into ready, dropping the hold note", async () => {

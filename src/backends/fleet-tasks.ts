@@ -469,7 +469,7 @@ function ftPriority(priority: number): string {
 
 /** Where a structured hold puts a row: its lane, wake time, owner and options. */
 interface HoldPlacement {
-  lane: "captain" | "parked" | "scheduled";
+  lane: "captain" | "inbox" | "parked" | "scheduled";
   wake_at?: string;
   owner?: "arjun";
   /**
@@ -477,6 +477,21 @@ interface HoldPlacement {
    * captain hold's reason is its question, so it also sets ask.
    */
   options: { note: string; hold_kind: HoldKind | null; ask?: string };
+}
+
+/**
+ * The reason prefix of firstmate's intake hold: an undated external hold that
+ * means the row waits for triage. That is what the inbox lane is (and how an
+ * inbox row reads back), so the hold places the row there, not in parked.
+ */
+const INTAKE_REASON_PREFIX = "intake: ";
+
+function isIntakeHold(hold: Hold): boolean {
+  return (
+    hold.kind === "external" &&
+    !hold.until &&
+    hold.reason.startsWith(INTAKE_REASON_PREFIX)
+  );
 }
 
 function holdPlacement(hold: Hold): HoldPlacement {
@@ -492,6 +507,8 @@ function holdPlacement(hold: Hold): HoldPlacement {
       owner: "arjun",
       options,
     };
+  } else if (isIntakeHold(hold)) {
+    placement = { lane: "inbox", options };
   } else {
     // The lane implies future (scheduled) or parked; store any other kind.
     const laneKind = hold.until ? "future" : "parked";
@@ -1284,6 +1301,11 @@ export class FleetTasksStore implements Store {
         if (placement?.owner && row.owner !== placement.owner) {
           edit.owner = placement.owner;
         }
+        // An intake hold means nothing outside inbox, so the store refuses
+        // its reason (409 lane_mismatch) if the row left since it was read.
+        if (placement?.lane === "inbox" && Object.keys(edit).length > 0) {
+          edit.expected_lane = "inbox";
+        }
         changed.add("hold");
       }
     }
@@ -1327,8 +1349,10 @@ export class FleetTasksStore implements Store {
    * A deferred captain call whose wake date has passed shows the same hold as
    * a live one until the gardener wakes it, so an undated captain hold on a
    * row still in scheduled is not yet in place: it brings the call back.
+   * An intake hold an older build parked is not in place until it is in inbox.
    */
   holdInPlace(task: Task, hold: Hold): boolean {
+    if (isIntakeHold(hold)) return task.meta?.lane === "inbox";
     return !(
       task.meta?.lane === "scheduled" &&
       hold.kind === "captain" &&
