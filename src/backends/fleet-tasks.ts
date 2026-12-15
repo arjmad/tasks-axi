@@ -1307,10 +1307,12 @@ export class FleetTasksStore implements Store {
 
     // The lane moves first: an edit that made the row captain-owned before a
     // failed move would leave a row both hold verbs then refuse. A row already
-    // in the hold's lane moves only to take a new wake date.
+    // in the hold's lane moves only to take a new wake date, or for an intake
+    // hold, whose expected_lane has the store check the row is still there.
     if (
       move &&
       (move.lane !== row.lane ||
+        (patch.hold && isIntakeHold(patch.hold)) ||
         (move.wake_at !== undefined &&
           Date.parse(String(move.wake_at)) !== Date.parse(row.wake_at ?? "")))
     ) {
@@ -1344,8 +1346,10 @@ export class FleetTasksStore implements Store {
    * A deferred captain call whose wake date has passed shows the same hold as
    * a live one until the gardener wakes it, so an undated captain hold on a
    * row still in scheduled is not yet in place: it brings the call back.
+   * An intake hold an older build parked is not in place until it is in inbox.
    */
   holdInPlace(task: Task, hold: Hold): boolean {
+    if (isIntakeHold(hold)) return task.meta?.lane === "inbox";
     return !(
       task.meta?.lane === "scheduled" &&
       hold.kind === "captain" &&

@@ -1597,7 +1597,7 @@ describe("fleet-tasks edits and holds", () => {
     });
   });
 
-  it("keeps an intake hold in the inbox lane, in one write for an inbox row", async () => {
+  it("keeps an intake hold in the inbox lane and brings a parked one back", async () => {
     stub.role = "superuser";
     const reason = "intake: waits for the Monday triage, call: pick one";
     const hold = (id: string, ...extra: string[]) =>
@@ -1611,15 +1611,24 @@ describe("fleet-tasks edits and holds", () => {
       stub.requests
         .filter((r) => r.method === "POST")
         .map((r) => [r.url, r.body]),
-    ).toEqual([["/api/tasks/a-1/edit", { options_json: { note: reason } }]]);
+    ).toEqual([
+      // The store checks the row is still in inbox before its note changes.
+      [
+        "/api/tasks/a-1/lane",
+        { lane: "inbox", expected_lane: "inbox", reason },
+      ],
+      ["/api/tasks/a-1/edit", { options_json: { note: reason } }],
+    ]);
+    const again = await hold("a-1");
+    expect(again).toContain("already held");
 
-    // A row triaged to ready, or parked on another wait, goes back to inbox.
+    // A row triaged to ready, or that an older build parked, goes to inbox.
     stub.row({ id: "b-1", lane: "ready", kind: "noticed" });
     stub.row({
       id: "c-1",
       lane: "parked",
       kind: "idea",
-      options_json: { note: "waits on the vendor", hold_kind: "external" },
+      options_json: { note: reason, hold_kind: "external" },
     });
     await hold("b-1");
     await hold("c-1");
