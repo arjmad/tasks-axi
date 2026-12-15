@@ -1613,13 +1613,13 @@ describe("fleet-tasks edits and holds", () => {
         .map((r) => [r.url, r.body]),
     ).toEqual([["/api/tasks/a-1/edit", { options_json: { note: reason } }]]);
 
-    // A row already worked, or parked by an older build, goes back to inbox.
+    // A row triaged to ready, or parked on another wait, goes back to inbox.
     stub.row({ id: "b-1", lane: "ready", kind: "noticed" });
     stub.row({
       id: "c-1",
       lane: "parked",
       kind: "idea",
-      options_json: { note: reason, hold_kind: "external" },
+      options_json: { note: "waits on the vendor", hold_kind: "external" },
     });
     await hold("b-1");
     await hold("c-1");
