@@ -107,6 +107,8 @@ class StubFleetTasks {
   /** Set failGets as soon as a create succeeds. */
   failGetsAfterCreate = false;
   failGetsAfterEdit = false;
+  /** Another writer's change, landing between a caller's read and its edit. */
+  beforeEdit: ((row: StubRow) => void) | undefined;
   /** Set failGets as soon as an evidence close succeeds. */
   failGetsAfterEvidenceClose = false;
   /** Close the row on the request's own evidence, then answer 409, as when another run closed it first. */
@@ -325,6 +327,10 @@ class StubFleetTasks {
         );
       }
       const edit = { ...(body ?? {}) };
+      if (this.beforeEdit) this.beforeEdit(row);
+      if (edit.expected_lane && edit.expected_lane !== row.lane) {
+        return fail(409, "lane_mismatch", `task ${row.id} is in ${row.lane}`);
+      }
       // Apps keeps its own wake_lane through an edit that does not name it.
       const curOpts = row.options_json;
       if (
@@ -1612,12 +1618,11 @@ describe("fleet-tasks edits and holds", () => {
         .filter((r) => r.method === "POST")
         .map((r) => [r.url, r.body]),
     ).toEqual([
-      // The store checks the row is still in inbox before its note changes.
+      // One write: the store checks the lane and records the note together.
       [
-        "/api/tasks/a-1/lane",
-        { lane: "inbox", expected_lane: "inbox", reason },
+        "/api/tasks/a-1/edit",
+        { options_json: { note: reason }, expected_lane: "inbox" },
       ],
-      ["/api/tasks/a-1/edit", { options_json: { note: reason } }],
     ]);
     const again = await hold("a-1");
     expect(again).toContain("already held");
@@ -1638,6 +1643,16 @@ describe("fleet-tasks edits and holds", () => {
       expect(task?.meta?.lane).toBe("inbox");
       expect(task?.hold).toEqual({ reason, kind: "external" });
     }
+
+    // A vendor hold that lands after the read keeps its lane and its reason.
+    stub.row({ id: "f-1", lane: "inbox", kind: "idea" });
+    stub.beforeEdit = (row) => {
+      row.lane = "scheduled";
+      row.options_json = { note: "vendor", hold_kind: "external" };
+    };
+    await expect(hold("f-1")).rejects.toThrow(/scheduled/);
+    stub.beforeEdit = undefined;
+    expect((await store.get("f-1"))?.hold?.reason).toBe("vendor");
 
     // Only the undated intake hold belongs there.
     stub.row({ id: "d-1", lane: "inbox", kind: "noticed" });

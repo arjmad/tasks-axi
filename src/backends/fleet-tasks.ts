@@ -1301,18 +1301,21 @@ export class FleetTasksStore implements Store {
         if (placement?.owner && row.owner !== placement.owner) {
           edit.owner = placement.owner;
         }
+        // An intake hold means nothing outside inbox, so the store refuses
+        // its reason (409 lane_mismatch) if the row left since it was read.
+        if (placement?.lane === "inbox" && Object.keys(edit).length > 0) {
+          edit.expected_lane = "inbox";
+        }
         changed.add("hold");
       }
     }
 
     // The lane moves first: an edit that made the row captain-owned before a
     // failed move would leave a row both hold verbs then refuse. A row already
-    // in the hold's lane moves only to take a new wake date, or for an intake
-    // hold, whose expected_lane has the store check the row is still there.
+    // in the hold's lane moves only to take a new wake date.
     if (
       move &&
       (move.lane !== row.lane ||
-        (patch.hold && isIntakeHold(patch.hold)) ||
         (move.wake_at !== undefined &&
           Date.parse(String(move.wake_at)) !== Date.parse(row.wake_at ?? "")))
     ) {
