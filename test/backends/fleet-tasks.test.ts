@@ -60,6 +60,7 @@ interface StubRow {
   owner: string;
   domain: string;
   wake_at: string | null;
+  waiting_on?: string | null;
   options_json: Record<string, unknown> | null;
   proof_json: Record<string, unknown> | null;
   created_at: string;
@@ -77,7 +78,7 @@ function stubHome(value: unknown): string | null {
 /** Apps' isCaptainTask (policy.js). */
 function isStubCaptainRow(row: StubRow): boolean {
   return (
-    row.lane === "captain" || row.kind === "captain" || row.owner === "arjun"
+    row.lane === "needs_you" || row.kind === "captain" || row.owner === "arjun"
   );
 }
 
@@ -228,6 +229,28 @@ class StubFleetTasks {
       return fail(500, "boom", "down");
     if (parts[0] !== "api" || parts[1] !== "tasks")
       return fail(404, "nope", "no route");
+    // Like apps/tasks after the lanes v2 cutover, a renamed lane is refused.
+    const renamed: Record<string, string[]> = {
+      inbox: ["intake", "noticed", "ideas"],
+      active: ["running"],
+      captain: ["needs_you"],
+    };
+    for (const named of [
+      url.searchParams.get("lane"),
+      body?.lane,
+      body?.expected_lane,
+      (body?.options_json as Record<string, unknown> | null | undefined)
+        ?.wake_lane,
+    ]) {
+      if (typeof named === "string" && named in renamed) {
+        return send(400, {
+          error: "lane_renamed",
+          message: `lane ${named} was renamed`,
+          lane: named,
+          renamed_to: renamed[named],
+        });
+      }
+    }
     // Like Express, the static ready-list route matches the raw path only.
     if (req.method === "GET" && url.pathname === "/api/tasks/ready")
       return send(200, { tasks: [] });
@@ -261,11 +284,11 @@ class StubFleetTasks {
       const id = String(input.id);
       if (this.rows.has(id))
         return fail(409, "duplicate_id", `task id already exists: ${id}`);
-      let lane = typeof input.lane === "string" ? input.lane : "inbox";
+      let lane = typeof input.lane === "string" ? input.lane : "intake";
       const captain = input.owner === "arjun" || input.kind === "captain";
-      if (captain && lane === "inbox") lane = "captain";
-      if (input.wake_at && lane !== "captain") lane = "scheduled";
-      if (input.start_active) lane = "active";
+      if (captain && lane === "intake") lane = "needs_you";
+      if (input.wake_at && lane !== "needs_you") lane = "scheduled";
+      if (input.start_active) lane = "running";
       const row = this.row({
         id,
         title: String(input.title),
@@ -285,7 +308,7 @@ class StubFleetTasks {
         home: stubHome(input.home),
       });
       let claim: StubClaim | null = null;
-      if (lane === "active") {
+      if (lane === "running") {
         claim = this.claim(
           id,
           String(req.headers["x-fleet-actor"] ?? "operator"),
@@ -467,15 +490,17 @@ class StubFleetTasks {
       if (
         this.role === "superuser" &&
         isStubCaptainRow(row) &&
-        lane !== "captain" &&
+        lane !== "needs_you" &&
         !(typeof input.captain_words === "string" && input.captain_words.trim())
       ) {
         return fail(400, "captain_words_required", "captain_words required");
       }
       // Apps' Ideas rule (policy.js assertCanMoveLane): a superuser closes an
       // idea, or readies one he has not approved, only with his words.
+      const triage = ["intake", "noticed", "ideas"];
       const unapproved =
-        row.lane === "inbox" || row.options_json?.wake_lane === "inbox";
+        triage.includes(row.lane) ||
+        triage.includes(String(row.options_json?.wake_lane));
       if (
         this.ideaNeedsWords(row, input) &&
         (["done", "dropped"].includes(lane) || (lane === "ready" && unapproved))
@@ -487,7 +512,12 @@ class StubFleetTasks {
           return fail(400, "wake_at_required", "wake_at required");
         if (input.wake_at) row.wake_at = String(input.wake_at);
       }
-      if (lane === "captain") row.owner = "arjun";
+      if (lane === "waiting") {
+        if (!row.waiting_on)
+          return fail(400, "waiting_on_required", "waiting_on required");
+        if (input.wake_at) row.wake_at = String(input.wake_at);
+      }
+      if (lane === "needs_you") row.owner = "arjun";
       // Apps clears its wake_lane stamp when a row reaches ready.
       if (
         lane === "ready" &&
@@ -505,7 +535,7 @@ class StubFleetTasks {
       const held = this.claims.get(row.id);
       if (held && Date.parse(held.lease_expires_at) <= NOW) {
         this.claims.delete(row.id);
-        if (row.lane === "active") row.lane = "ready";
+        if (row.lane === "running") row.lane = "ready";
       } else if (held) {
         return fail(
           409,
@@ -520,7 +550,7 @@ class StubFleetTasks {
           `task ${row.id} is in lane ${row.lane}; only ready tasks can be claimed`,
         );
       }
-      row.lane = "active";
+      row.lane = "running";
       const claim = this.claim(
         row.id,
         String(req.headers["x-fleet-actor"] ?? "operator"),
@@ -701,18 +731,55 @@ describe("fleet-tasks read mapping", () => {
 
     expect(map({ lane: "ready" })).toMatchObject({ state: "queued" });
     expect(map({ lane: "ready" }).hold).toBeUndefined();
-    expect(map({ lane: "active" }).state).toBe("in_flight");
+    expect(map({ lane: "running" }).state).toBe("in_flight");
     expect(map({ lane: "done" }).state).toBe("done");
     expect(map({ lane: "dropped" })).toMatchObject({
       state: "done",
       meta: { lane: "dropped" },
     });
-    expect(map({ lane: "inbox" }).hold).toEqual({
-      reason: "in the Fleet Tasks inbox lane, awaiting triage",
+    expect(map({ lane: "intake" }).hold).toEqual({
+      reason: "in the Fleet Tasks intake lane, awaiting triage",
       kind: "external",
     });
+    expect(map({ lane: "noticed", kind: "noticed" })).toMatchObject({
+      state: "queued",
+      hold: { reason: expect.stringContaining("noticed"), kind: "external" },
+    });
+    expect(map({ lane: "ideas", kind: "idea" })).toMatchObject({
+      state: "queued",
+      hold: { reason: expect.stringContaining("ideas"), kind: "external" },
+    });
+    // A wait is held until its follow-up; a leftover question never masks it.
     expect(
-      map({ lane: "captain", options_json: { ask: "Pay now?", note: "n" } })
+      map({
+        lane: "waiting",
+        waiting_on: "the carrier",
+        wake_at: localNoon("2026-12-17"),
+        options_json: { ask: "old question?" },
+      }),
+    ).toMatchObject({
+      state: "queued",
+      hold: {
+        reason: "waiting on the carrier",
+        kind: "external",
+        until: "2026-12-17",
+      },
+      meta: { lane: "waiting", waiting_on: "the carrier" },
+    });
+    // Due but not yet woken, it is still held.
+    expect(
+      map({
+        lane: "waiting",
+        waiting_on: "the carrier",
+        wake_at: localNoon("2026-12-09"),
+        options_json: { note: "sent the claim" },
+      }).hold,
+    ).toEqual({ reason: "sent the claim", kind: "external" });
+    expect(
+      map({ lane: "waiting", owner: "arjun", waiting_on: "the bank" }).hold,
+    ).toEqual({ reason: "waiting on the bank", kind: "captain" });
+    expect(
+      map({ lane: "needs_you", options_json: { ask: "Pay now?", note: "n" } })
         .hold,
     ).toEqual({ reason: "Pay now?", kind: "captain" });
     expect(
@@ -746,13 +813,60 @@ describe("fleet-tasks read mapping", () => {
     });
   });
 
+  it("refuses a row in a lane it does not know, on every read and before any write", async () => {
+    stub.role = "superuser";
+    for (const lane of ["inbox", "active", "captain", "someday"]) {
+      stub.rows.clear();
+      stub.row({ id: "x-1", lane });
+      const unknown = {
+        code: "UNSUPPORTED",
+        message: expect.stringContaining(`"x-1" in lane "${lane}"`),
+      };
+      for (const run of [
+        () => listCommand([], ctxFor()),
+        () => readyCommand([], ctxFor()),
+        () => showCommand(["x-1"], ctxFor()),
+        () => ctxFor().store.transition("x-1", "in_flight"),
+        () => ctxFor().store.transition("x-1", "done", { note: "n" }),
+        () => ctxFor().store.update("x-1", { hold: null }),
+      ]) {
+        await expect(run()).rejects.toMatchObject(unknown);
+      }
+    }
+    expect(stub.writes()).toEqual([]);
+  });
+
+  it("keeps a claim's one-time generation in the unknown-lane refusal", () => {
+    expect(() =>
+      rowToTask(
+        { id: "x-1", title: "t", kind: "task", lane: "active" },
+        { claim: { claimed_by: "tester", generation: "gen-7" } },
+      ),
+    ).toThrow(/gen-7/);
+  });
+
+  it("shows a renamed lane's new names", async () => {
+    await expect(
+      addCommand(
+        ["w-1", "t", "--meta", 'options_json={"wake_lane":"captain"}'],
+        ctxFor(),
+      ),
+    ).rejects.toMatchObject({
+      code: "VALIDATION_ERROR",
+      message: expect.stringContaining(
+        "lane_renamed: lane captain was renamed",
+      ),
+      suggestions: expect.arrayContaining(["Lane captain is now needs_you"]),
+    });
+  });
+
   it("maps priority, dates, links, deps, claim and Fleet columns", () => {
     const task = rowToTask(
       {
         id: "ship-1",
         title: "ship it https://github.com/o/r/pull/7",
         body: "  indented body\n  kept verbatim",
-        lane: "active",
+        lane: "running",
         kind: "ship",
         repo: "apps",
         priority: "p0",
@@ -803,7 +917,7 @@ describe("fleet-tasks read mapping", () => {
       { type: "discovered-from", id: "d-1" },
     ]);
     expect(task.meta).toMatchObject({
-      lane: "active",
+      lane: "running",
       domain: "ecomills",
       due_at: "2026-12-31",
       claim: { claimed_by: "cade" },
@@ -813,7 +927,7 @@ describe("fleet-tasks read mapping", () => {
   it("lists open and closed lanes, with blockers from blocked_by", async () => {
     stub.row({ id: "blocker-1", lane: "ready" });
     stub.row({ id: "work-1", lane: "ready", repo: "apps" });
-    stub.row({ id: "triage-1", lane: "inbox", kind: "noticed" });
+    stub.row({ id: "triage-1", lane: "intake", kind: "noticed" });
     stub.row({
       id: "shipped-1",
       lane: "done",
@@ -852,10 +966,10 @@ describe("fleet-tasks read mapping", () => {
   it("derives ready and held like Fleet Tasks' own lanes", async () => {
     stub.row({ id: "blocker-1", lane: "ready" });
     stub.row({ id: "work-1", lane: "ready" });
-    stub.row({ id: "triage-1", lane: "inbox", kind: "noticed" });
+    stub.row({ id: "triage-1", lane: "intake", kind: "noticed" });
     stub.row({
       id: "call-1",
-      lane: "captain",
+      lane: "needs_you",
       kind: "captain",
       owner: "arjun",
     });
@@ -911,7 +1025,7 @@ describe("fleet-tasks writes", () => {
       body: "why",
       deps: [{ type: "blocked-by", id: "blocker-1" }],
     });
-    // Operator filings land in the inbox, so the new row reads as held.
+    // Operator filings land in intake, so the new row reads as held.
     expect(task).toMatchObject({
       id: "new-1",
       state: "queued",
@@ -978,7 +1092,7 @@ describe("fleet-tasks writes", () => {
       until: null,
     });
     expect(parsed.task.meta).toMatchObject({
-      lane: "captain",
+      lane: "needs_you",
       owner: "arjun",
       domain: "ecomills",
       options_json: options,
@@ -1011,7 +1125,7 @@ describe("fleet-tasks writes", () => {
     });
     stub.row({
       id: "call-1",
-      lane: "captain",
+      lane: "needs_you",
       kind: "captain",
       owner: "arjun",
       options_json: { ask: "A or B?", options: ["A", "B"] },
@@ -1063,7 +1177,7 @@ describe("fleet-tasks writes", () => {
       }),
     ).toMatchObject({
       owner: "arjun",
-      lane: "captain",
+      lane: "needs_you",
       options_json: { note: "his call", ask: "his call" },
     });
     expect(
@@ -1114,7 +1228,7 @@ describe("fleet-tasks writes", () => {
       task: {
         state: "in_flight",
         meta: {
-          lane: "active",
+          lane: "running",
           claim: { claimed_by: "tester", generation: "gen-1" },
         },
       },
@@ -1231,7 +1345,7 @@ describe("fleet-tasks writes", () => {
   });
 
   it("treats an expired lease as queued, ready and reclaimable", async () => {
-    stub.row({ id: "stale-1", lane: "active" });
+    stub.row({ id: "stale-1", lane: "running" });
     stub.claims.set("stale-1", {
       task_id: "stale-1",
       claimed_by: "gone",
@@ -1253,7 +1367,7 @@ describe("fleet-tasks writes", () => {
   });
 
   it("lets the server refuse a live lease another worker holds", async () => {
-    stub.row({ id: "theirs-1", lane: "active" });
+    stub.row({ id: "theirs-1", lane: "running" });
     stub.claims.set("theirs-1", {
       task_id: "theirs-1",
       claimed_by: "someone-else",
@@ -1277,7 +1391,7 @@ describe("fleet-tasks writes", () => {
   });
 
   it("refuses to start a row the server will not claim", async () => {
-    stub.row({ id: "triage-1", lane: "inbox" });
+    stub.row({ id: "triage-1", lane: "intake" });
     await expect(startCommand(["triage-1"], ctxFor())).rejects.toMatchObject({
       code: "CONFLICT",
       message: expect.stringContaining("only ready tasks can be claimed"),
@@ -1309,7 +1423,7 @@ describe("fleet-tasks writes", () => {
     const done = stub.writes().at(-1)!;
     expect(done.url).toBe("/api/tasks/work-1/done");
     expect(done.body).toEqual({
-      expected_lane: "active",
+      expected_lane: "running",
       proof: { pr_url: "https://github.com/o/r/pull/9" },
       reason: "landed",
       generation,
@@ -1575,7 +1689,7 @@ describe("fleet-tasks edits and holds", () => {
       ],
       [
         "/api/tasks/c-1/lane",
-        { lane: "captain", expected_lane: "ready", reason: "his call" },
+        { lane: "needs_you", expected_lane: "ready", reason: "his call" },
       ],
     ]);
     const edits = stub.requests
@@ -1603,7 +1717,65 @@ describe("fleet-tasks edits and holds", () => {
     });
   });
 
-  it("keeps an intake hold in the inbox lane and brings a parked one back", async () => {
+  it("re-dates a wait in place, and parks it once no date is given", async () => {
+    stub.role = "superuser";
+    const hold = (id: string, ...extra: string[]) =>
+      holdCommand(
+        [id, "--reason", "claim filed", "--kind", "external", ...extra],
+        ctxFor(),
+      );
+    stub.row({
+      id: "w-1",
+      lane: "waiting",
+      waiting_on: "the carrier",
+      wake_at: localNoon("2026-12-12"),
+    });
+    // Woken to ready, the row still names whom it waits on.
+    stub.row({ id: "w-2", lane: "ready", waiting_on: "the carrier" });
+    stub.row({ id: "w-3", lane: "ready", waiting_on: "the carrier" });
+    await hold("w-1", "--until", "2026-12-20");
+    await hold("w-2", "--until", "2026-12-20");
+    // The server pushes a wait's past date a week out; scheduled wakes on it.
+    await hold("w-3", "--until", "2026-12-10");
+    const store = ctxFor().store;
+    for (const id of ["w-1", "w-2"]) {
+      const task = await store.get(id);
+      expect(task?.meta?.lane).toBe("waiting");
+      expect(task?.hold).toEqual({
+        reason: "claim filed",
+        kind: "external",
+        until: "2026-12-20",
+      });
+    }
+    expect(stub.rows.get("w-3")?.lane).toBe("scheduled");
+
+    await hold("w-1");
+    expect(stub.rows.get("w-1")?.lane).toBe("parked");
+    await unholdCommand(["w-2"], ctxFor());
+    expect(stub.rows.get("w-2")?.lane).toBe("ready");
+  });
+
+  it("brings a waiting captain call back, and leaves its answer to him", async () => {
+    stub.role = "superuser";
+    stub.row({
+      id: "w-1",
+      lane: "waiting",
+      owner: "arjun",
+      waiting_on: "the bank",
+      wake_at: localNoon("2026-12-09"),
+      options_json: { ask: "A or B?" },
+    });
+    await expect(unholdCommand(["w-1"], ctxFor())).rejects.toMatchObject({
+      code: "UNSUPPORTED",
+    });
+    await holdCommand(
+      ["w-1", "--reason", "A or B?", "--kind", "captain"],
+      ctxFor(),
+    );
+    expect(stub.rows.get("w-1")?.lane).toBe("needs_you");
+  });
+
+  it("keeps an intake hold at the front door and brings a triaged one back to its shelf", async () => {
     stub.role = "superuser";
     const reason = "intake: waits for the Monday triage, call: pick one";
     const hold = (id: string, ...extra: string[]) =>
@@ -1611,7 +1783,7 @@ describe("fleet-tasks edits and holds", () => {
         [id, "--reason", reason, "--kind", "external", ...extra],
         ctxFor(),
       );
-    stub.row({ id: "a-1", lane: "inbox", kind: "idea" });
+    stub.row({ id: "a-1", lane: "intake", kind: "idea" });
     await hold("a-1");
     expect(
       stub.requests
@@ -1621,13 +1793,13 @@ describe("fleet-tasks edits and holds", () => {
       // One write: the store checks the lane and records the note together.
       [
         "/api/tasks/a-1/edit",
-        { options_json: { note: reason }, expected_lane: "inbox" },
+        { options_json: { note: reason }, expected_lane: "intake" },
       ],
     ]);
     const again = await hold("a-1");
     expect(again).toContain("already held");
 
-    // A row triaged to ready, or that an older build parked, goes to inbox.
+    // A row already triaged goes back to the shelf that holds its kind.
     stub.row({ id: "b-1", lane: "ready", kind: "noticed" });
     stub.row({
       id: "c-1",
@@ -1635,17 +1807,25 @@ describe("fleet-tasks edits and holds", () => {
       kind: "idea",
       options_json: { note: reason, hold_kind: "external" },
     });
-    await hold("b-1");
-    await hold("c-1");
+    stub.row({ id: "g-1", lane: "ready" });
+    stub.row({ id: "h-1", lane: "ideas", kind: "idea" });
+    for (const id of ["b-1", "c-1", "g-1", "h-1"]) await hold(id);
     const store = ctxFor().store;
-    for (const id of ["a-1", "b-1", "c-1"]) {
+    for (const [id, lane] of [
+      ["a-1", "intake"],
+      ["b-1", "noticed"],
+      ["c-1", "ideas"],
+      ["g-1", "intake"],
+      ["h-1", "ideas"],
+    ]) {
       const task = await store.get(id);
-      expect(task?.meta?.lane).toBe("inbox");
+      expect(task?.meta?.lane).toBe(lane);
       expect(task?.hold).toEqual({ reason, kind: "external" });
+      expect(await hold(id)).toContain("already held");
     }
 
     // A vendor hold that lands after the read keeps its lane and its reason.
-    stub.row({ id: "f-1", lane: "inbox", kind: "idea" });
+    stub.row({ id: "f-1", lane: "intake", kind: "idea" });
     stub.beforeEdit = (row) => {
       row.lane = "scheduled";
       row.options_json = { note: "vendor", hold_kind: "external" };
@@ -1655,8 +1835,8 @@ describe("fleet-tasks edits and holds", () => {
     expect((await store.get("f-1"))?.hold?.reason).toBe("vendor");
 
     // Only the undated intake hold belongs there.
-    stub.row({ id: "d-1", lane: "inbox", kind: "noticed" });
-    stub.row({ id: "e-1", lane: "inbox", kind: "noticed" });
+    stub.row({ id: "d-1", lane: "intake", kind: "noticed" });
+    stub.row({ id: "e-1", lane: "intake", kind: "noticed" });
     await hold("d-1", "--until", "2099-01-01");
     await holdCommand(
       ["e-1", "--reason", "waits on the vendor", "--kind", "external"],
@@ -1666,19 +1846,19 @@ describe("fleet-tasks edits and holds", () => {
     expect((await store.get("e-1"))?.meta?.lane).toBe("parked");
   });
 
-  it("unholds a parked or inbox row into ready, dropping the hold note", async () => {
+  it("unholds a parked or intake row into ready, dropping the hold note", async () => {
     stub.role = "superuser";
     stub.row({
       id: "a-1",
       lane: "parked",
       options_json: { note: "wait", hold_kind: "load" },
     });
-    stub.row({ id: "n-1", lane: "inbox", kind: "noticed" });
-    // A triaged row parked out of inbox carries Apps' wake_lane stamp.
+    stub.row({ id: "n-1", lane: "intake", kind: "noticed" });
+    // A row parked out of intake carries Apps' wake_lane stamp.
     stub.row({
       id: "w-1",
       lane: "parked",
-      options_json: { note: "later", wake_lane: "inbox" },
+      options_json: { note: "later", wake_lane: "intake" },
     });
     await unholdCommand(["a-1"], ctxFor());
     await unholdCommand(["n-1"], ctxFor());
@@ -1695,7 +1875,7 @@ describe("fleet-tasks edits and holds", () => {
     expect(stub.rows.get("n-1")?.lane).toBe("ready");
     expect(stub.writes().map((r) => r.body)).toEqual([
       { lane: "ready", expected_lane: "parked", reason: "unhold" },
-      { lane: "ready", expected_lane: "inbox", reason: "unhold" },
+      { lane: "ready", expected_lane: "intake", reason: "unhold" },
       { lane: "ready", expected_lane: "parked", reason: "unhold" },
     ]);
   });
@@ -1728,7 +1908,7 @@ describe("fleet-tasks edits and holds", () => {
     stub.role = "superuser";
     stub.row({
       id: "o-1",
-      lane: "captain",
+      lane: "needs_you",
       kind: "captain",
       owner: "arjun",
       options_json: { options: ["A", "B"], ask: "A or B?" },
@@ -1748,7 +1928,7 @@ describe("fleet-tasks edits and holds", () => {
     stub.role = "superuser";
     stub.row({
       id: "call-1",
-      lane: "captain",
+      lane: "needs_you",
       kind: "captain",
       owner: "arjun",
     });
@@ -1828,19 +2008,19 @@ describe("fleet-tasks edits and holds", () => {
       ctxFor(),
     );
     expect(out).toContain("ok: hold later-1");
-    // One lane move into captain: no wake date and no captain words.
+    // One lane move into needs_you: no wake date and no captain words.
     expect(stub.writes().map((r) => [r.url, r.body])).toEqual([
       [
         "/api/tasks/later-1/lane",
         {
-          lane: "captain",
+          lane: "needs_you",
           expected_lane: "scheduled",
           reason: "captain call",
         },
       ],
     ]);
     const row = stub.rows.get("later-1");
-    expect(row?.lane).toBe("captain");
+    expect(row?.lane).toBe("needs_you");
     expect(row?.owner).toBe("arjun");
     // As on a live call, the hold's reason becomes the question; firstmate
     // writes its own options_json right after.
@@ -1868,7 +2048,7 @@ describe("fleet-tasks edits and holds", () => {
       ["later-1", "--reason", "captain call", "--kind", "captain"],
       ctxFor(),
     );
-    expect(stub.rows.get("later-1")?.lane).toBe("captain");
+    expect(stub.rows.get("later-1")?.lane).toBe("needs_you");
   });
 
   it("brings back a woken-date call even when its shown hold matches", async () => {
@@ -1889,7 +2069,7 @@ describe("fleet-tasks edits and holds", () => {
       ),
     ) as { already?: boolean };
     expect(moved.already).toBeUndefined();
-    expect(stub.rows.get("later-1")?.lane).toBe("captain");
+    expect(stub.rows.get("later-1")?.lane).toBe("needs_you");
   });
 
   it("answers already, with no write, for a hold equal to the one shown", async () => {
@@ -1897,11 +2077,11 @@ describe("fleet-tasks edits and holds", () => {
     // A live call's own note survives a replay of its shown hold.
     stub.row({
       id: "call-1",
-      lane: "captain",
+      lane: "needs_you",
       owner: "arjun",
       options_json: { ask: "A or B?", note: "Keep the original quote" },
     });
-    stub.row({ id: "inbox-1", lane: "inbox" });
+    stub.row({ id: "intake-1", lane: "intake" });
     // An overdue non-captain row stays on the scheduled wake path.
     stub.row({
       id: "overdue-1",
@@ -1941,9 +2121,9 @@ describe("fleet-tasks edits and holds", () => {
       ["parked-call", "--reason", "Which vendor?", "--kind", "captain"],
       ["call-1", "--reason", "A or B?", "--kind", "captain"],
       [
-        "inbox-1",
+        "intake-1",
         "--reason",
-        "in the Fleet Tasks inbox lane, awaiting triage",
+        "in the Fleet Tasks intake lane, awaiting triage",
         "--kind",
         "external",
       ],
@@ -1968,7 +2148,7 @@ describe("fleet-tasks edits and holds", () => {
     expect(stub.rows.get("call-1")?.options_json?.note).toBe(
       "Keep the original quote",
     );
-    expect(stub.rows.get("inbox-1")?.lane).toBe("inbox");
+    expect(stub.rows.get("intake-1")?.lane).toBe("intake");
     expect(stub.rows.get("overdue-1")?.lane).toBe("scheduled");
   });
 
@@ -1995,7 +2175,7 @@ describe("fleet-tasks edits and holds", () => {
     stub.role = "superuser";
     stub.row({
       id: "call-1",
-      lane: "captain",
+      lane: "needs_you",
       kind: "captain",
       owner: "arjun",
       options_json: { ask: "A or B?", note: "old" },
@@ -2012,7 +2192,7 @@ describe("fleet-tasks edits and holds", () => {
     expect(edits.map((r) => r.body)).toEqual([
       { options_json: { ask: "new reason", note: "new reason" } },
     ]);
-    expect(stub.rows.get("call-1")?.lane).toBe("captain");
+    expect(stub.rows.get("call-1")?.lane).toBe("needs_you");
     expect((await ctxFor().store.get("call-1"))?.hold?.reason).toBe(
       "new reason",
     );
@@ -2020,7 +2200,7 @@ describe("fleet-tasks edits and holds", () => {
 
   it("refuses to hold a row in flight", async () => {
     stub.role = "superuser";
-    stub.row({ id: "a-1", lane: "active" });
+    stub.row({ id: "a-1", lane: "running" });
     stub.claims.set("a-1", {
       task_id: "a-1",
       claimed_by: "tester",
@@ -2045,7 +2225,7 @@ describe("fleet-tasks captain answers", () => {
   const answers = () => stub.requests.filter((r) => r.url.endsWith("/answer"));
 
   it("closes a captain call with his words and the decision", async () => {
-    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
+    stub.row({ id: "c-1", lane: "needs_you", kind: "captain", owner: "arjun" });
     const out = JSON.parse(
       await answerCommand(
         ["c-1", "--words-file", words, "--decision", "Ship", "--json"],
@@ -2060,9 +2240,9 @@ describe("fleet-tasks captain answers", () => {
   });
 
   it("takes a retried relay of an answer the store already took as done", async () => {
-    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
-    stub.row({ id: "c-2", lane: "captain", kind: "captain", owner: "arjun" });
-    stub.row({ id: "c-3", lane: "captain", kind: "captain", owner: "arjun" });
+    stub.row({ id: "c-1", lane: "needs_you", kind: "captain", owner: "arjun" });
+    stub.row({ id: "c-2", lane: "needs_you", kind: "captain", owner: "arjun" });
+    stub.row({ id: "c-3", lane: "needs_you", kind: "captain", owner: "arjun" });
     const close = ["c-1", "--words-file", words, "--decision", "Ship"];
     const release = [
       "c-2",
@@ -2104,8 +2284,8 @@ describe("fleet-tasks captain answers", () => {
   });
 
   it("releases and defers through the answer route", async () => {
-    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
-    stub.row({ id: "c-2", lane: "captain", kind: "captain", owner: "arjun" });
+    stub.row({ id: "c-1", lane: "needs_you", kind: "captain", owner: "arjun" });
+    stub.row({ id: "c-2", lane: "needs_you", kind: "captain", owner: "arjun" });
     await answerCommand(
       ["c-1", "--words-file", words, "--decision", "Fleet", "--release"],
       ctxFor(),
@@ -2132,7 +2312,7 @@ describe("fleet-tasks captain answers", () => {
     expect(stub.rows.get("c-2")?.lane).toBe("scheduled");
   });
 
-  it("answers a deferred call that left the captain lane", async () => {
+  it("answers a deferred call that left the needs_you lane", async () => {
     stub.row({
       id: "c-1",
       lane: "scheduled",
@@ -2148,7 +2328,7 @@ describe("fleet-tasks captain answers", () => {
   });
 
   it("refuses an answer without his words, before any write", async () => {
-    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
+    stub.row({ id: "c-1", lane: "needs_you", kind: "captain", owner: "arjun" });
     const empty = join(dir, "empty.txt");
     writeFileSync(empty, "  \n");
     await expect(
@@ -2185,7 +2365,7 @@ describe("fleet-tasks captain answers", () => {
   });
 
   it("keeps done and unhold refused on a captain call, naming answer", async () => {
-    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
+    stub.row({ id: "c-1", lane: "needs_you", kind: "captain", owner: "arjun" });
     await expect(doneCommand(["c-1"], ctxFor())).rejects.toMatchObject({
       code: "UNSUPPORTED",
       suggestions: [
@@ -2200,7 +2380,7 @@ describe("fleet-tasks captain answers", () => {
   });
 
   it("keeps a captain call refused even with his words, naming answer", async () => {
-    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
+    stub.row({ id: "c-1", lane: "needs_you", kind: "captain", owner: "arjun" });
     for (const run of [
       () => doneCommand(["c-1", "--words-file", words], ctxFor()),
       () => unholdCommand(["c-1", "--words-file", words], ctxFor()),
@@ -2212,7 +2392,7 @@ describe("fleet-tasks captain answers", () => {
         ]),
       });
     }
-    expect(stub.rows.get("c-1")?.lane).toBe("captain");
+    expect(stub.rows.get("c-1")?.lane).toBe("needs_you");
   });
 });
 
@@ -2231,7 +2411,7 @@ describe("fleet-tasks evidence closes", () => {
       ["c-3", "pr-merged", PR],
     ] as const;
     for (const [id, kind, source] of cases) {
-      stub.row({ id, lane: "captain", kind: "captain", owner: "arjun" });
+      stub.row({ id, lane: "needs_you", kind: "captain", owner: "arjun" });
       const out = JSON.parse(
         await evidenceCloseCommand(
           [id, "--evidence", kind, "--source", source, "--json"],
@@ -2260,7 +2440,7 @@ describe("fleet-tasks evidence closes", () => {
   });
 
   it("takes a retried close the store already took as done, and refuses other evidence on it", async () => {
-    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
+    stub.row({ id: "c-1", lane: "needs_you", kind: "captain", owner: "arjun" });
     const args = ["c-1", "--evidence", "pr-merged", "--source", PR];
     expect(await evidenceCloseCommand(args, ctxFor())).toContain(
       "-> closed on pr-merged",
@@ -2276,7 +2456,7 @@ describe("fleet-tasks evidence closes", () => {
   });
 
   it("refuses an unknown kind, a missing or blank source, and a non-PR pr-merged source, before any request", async () => {
-    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
+    stub.row({ id: "c-1", lane: "needs_you", kind: "captain", owner: "arjun" });
     for (const args of [
       ["c-1", "--evidence", "hunch", "--source", "chat"],
       ["c-1", "--source", "chat"],
@@ -2292,11 +2472,11 @@ describe("fleet-tasks evidence closes", () => {
       });
     }
     expect(stub.requests.filter((r) => r.method === "POST")).toEqual([]);
-    expect(stub.rows.get("c-1")?.lane).toBe("captain");
+    expect(stub.rows.get("c-1")?.lane).toBe("needs_you");
   });
 
   it("takes a close another run made first on the same evidence as already done", async () => {
-    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
+    stub.row({ id: "c-1", lane: "needs_you", kind: "captain", owner: "arjun" });
     stub.evidenceCloseRace = true;
     const out = await evidenceCloseCommand(
       ["c-1", "--evidence", "pr-merged", "--source", PR],
@@ -2306,7 +2486,7 @@ describe("fleet-tasks evidence closes", () => {
   });
 
   it("reports a close the store took even when the read after it fails", async () => {
-    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
+    stub.row({ id: "c-1", lane: "needs_you", kind: "captain", owner: "arjun" });
     stub.failGetsAfterEvidenceClose = true;
     const store = ctxFor().store;
     const { task, already } = await store.closeOnEvidence!("c-1", {
@@ -2318,7 +2498,7 @@ describe("fleet-tasks evidence closes", () => {
   });
 
   it("names done --words-file, not a bare done, when the row is an idea", async () => {
-    stub.row({ id: "i-1", lane: "captain", kind: "idea", owner: "arjun" });
+    stub.row({ id: "i-1", lane: "needs_you", kind: "idea", owner: "arjun" });
     await expect(
       evidenceCloseCommand(
         ["i-1", "--evidence", "recorded-answer", "--source", "x"],
@@ -2331,7 +2511,7 @@ describe("fleet-tasks evidence closes", () => {
 
   it("refuses a row that is not an open captain call, an idea, or a closed call", async () => {
     stub.row({ id: "t-1" });
-    stub.row({ id: "i-1", lane: "captain", kind: "idea", owner: "arjun" });
+    stub.row({ id: "i-1", lane: "needs_you", kind: "idea", owner: "arjun" });
     stub.row({ id: "c-9", lane: "done", kind: "captain", owner: "arjun" });
     const run = (id: string) =>
       evidenceCloseCommand(
@@ -2349,11 +2529,11 @@ describe("fleet-tasks evidence closes", () => {
   });
 
   it("keeps a plain close of a captain call refused", async () => {
-    stub.row({ id: "c-1", lane: "captain", kind: "captain", owner: "arjun" });
+    stub.row({ id: "c-1", lane: "needs_you", kind: "captain", owner: "arjun" });
     await expect(doneCommand(["c-1"], ctxFor())).rejects.toMatchObject({
       code: "UNSUPPORTED",
     });
-    expect(stub.rows.get("c-1")?.lane).toBe("captain");
+    expect(stub.rows.get("c-1")?.lane).toBe("needs_you");
   });
 });
 
@@ -2371,8 +2551,8 @@ describe("fleet-tasks idea answers relayed with his words", () => {
       (r) => r.method === "POST" && r.url.endsWith(`/${action}`),
     );
 
-  it("closes an inbox idea with done --words-file, carrying his words", async () => {
-    stub.row({ id: "idea-1", lane: "inbox", kind: "idea" });
+  it("closes an intake idea with done --words-file, carrying his words", async () => {
+    stub.row({ id: "idea-1", lane: "intake", kind: "idea" });
     // Without his words the superuser's close is refused (the Ideas rule).
     await expect(doneCommand(["idea-1"], ctxFor())).rejects.toMatchObject({
       code: "VALIDATION_ERROR",
@@ -2383,7 +2563,7 @@ describe("fleet-tasks idea answers relayed with his words", () => {
     ) as { task: { state: string } };
     expect(out.task.state).toBe("done");
     expect(posts("done").at(-1)?.body).toEqual({
-      expected_lane: "inbox",
+      expected_lane: "intake",
       captain_words: "Skip it, not worth it.",
     });
     expect(stub.rows.get("idea-1")?.proof_json).toMatchObject({
@@ -2408,13 +2588,13 @@ describe("fleet-tasks idea answers relayed with his words", () => {
     expect(posts("done")).toHaveLength(2);
   });
 
-  it("readies an inbox idea with unhold --words-file, carrying his words", async () => {
-    stub.row({ id: "idea-2", lane: "inbox", kind: "idea" });
+  it("readies an intake idea with unhold --words-file, carrying his words", async () => {
+    stub.row({ id: "idea-2", lane: "intake", kind: "idea" });
     await expect(unholdCommand(["idea-2"], ctxFor())).rejects.toMatchObject({
       code: "VALIDATION_ERROR",
       message: expect.stringContaining("captain_words_required"),
     });
-    expect(stub.rows.get("idea-2")?.lane).toBe("inbox");
+    expect(stub.rows.get("idea-2")?.lane).toBe("intake");
     writeFileSync(words, "Build it.\n");
     const out = await unholdCommand(
       ["idea-2", "--words-file", words],
@@ -2424,14 +2604,14 @@ describe("fleet-tasks idea answers relayed with his words", () => {
     expect(stub.rows.get("idea-2")?.lane).toBe("ready");
     expect(posts("lane").at(-1)?.body).toEqual({
       lane: "ready",
-      expected_lane: "inbox",
+      expected_lane: "intake",
       reason: "unhold",
       captain_words: "Build it.",
     });
   });
 
   it("refuses an empty --words-file before any write", async () => {
-    stub.row({ id: "idea-3", lane: "inbox", kind: "idea" });
+    stub.row({ id: "idea-3", lane: "intake", kind: "idea" });
     const empty = join(dir, "empty.txt");
     writeFileSync(empty, " \n");
     for (const run of [
@@ -2802,7 +2982,7 @@ describe("fleet-tasks homes", () => {
   it("refuses to hand off a row under a live claim, before any edit", async () => {
     seed();
     stub.role = "superuser";
-    stub.rows.get("main-1")!.lane = "active";
+    stub.rows.get("main-1")!.lane = "running";
     stub.claims.set("main-1", {
       task_id: "main-1",
       claimed_by: "worker",
@@ -2882,7 +3062,7 @@ describe("fleet-tasks errors and wiring", () => {
   it("splits a capped read of open work by lane, and refuses a capped lane", async () => {
     stub.row({ id: "r-1", lane: "ready" });
     stub.row({ id: "r-2", lane: "ready" });
-    stub.row({ id: "c-1", lane: "captain" });
+    stub.row({ id: "c-1", lane: "needs_you" });
     const store = new FleetTasksStore({
       url: stub.url,
       listCap: 2,

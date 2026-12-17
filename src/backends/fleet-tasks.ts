@@ -31,22 +31,28 @@ import { deriveLinks } from "./markdown-grammar.js";
  * The fleet-tasks backend: a remote Store over the Fleet Tasks HTTP API
  * (a PostgreSQL-backed shared backlog with lanes, leases and typed deps).
  *
- * Fleet Tasks has eight lanes; tasks-axi has three states plus structured
+ * Fleet Tasks has eleven lanes; tasks-axi has three states plus structured
  * holds. Reads map each lane onto a state and, where the lane keeps the row
  * out of dispatch, a hold, so `ready` / `held` derive the same answer Fleet
  * Tasks would:
  *
  *   ready              -> queued
- *   inbox              -> queued, held (external: awaiting triage)
- *   captain            -> queued, held (captain)
+ *   intake             -> queued, held (external: awaiting triage)
+ *   noticed | ideas    -> queued, held (external: on its discovery shelf)
+ *   needs_you          -> queued, held (captain)
+ *   waiting            -> queued, held until wake_at (captain when owned by
+ *                         the captain, else external: waiting on waiting_on)
  *   scheduled          -> queued, held until wake_at (captain when owned by
  *                         the captain, else options_json.hold_kind or future)
  *   parked             -> queued, held (captain when owned by the captain,
  *                         else options_json.hold_kind or parked)
- *   active             -> in_flight (the lease rides in meta.claim); a lease
+ *   running            -> in_flight (the lease rides in meta.claim); a lease
  *                         already expired reads as queued, since the server
  *                         lets anyone reclaim it and lists it as ready
  *   done | dropped     -> done (meta.lane keeps which)
+ *
+ * Any other lane is an error (laneOf), never a guessed state: the server and
+ * this client must speak the same lane names.
  *
  * The lane and the other Fleet Tasks columns ride in `meta`, verbatim.
  *
@@ -60,7 +66,7 @@ import { deriveLinks } from "./markdown-grammar.js";
  * and `unhold` refuse a captain-owned row, except a `hold --kind captain`
  * with no date: it re-asks a live call or brings a deferred one back before
  * its date, which the store allows without words. An idea is the captain's build or
- * skip, so a superuser token closes one (`done`) or lifts its inbox hold
+ * skip, so a superuser token closes one (`done`) or lifts its triage hold
  * (`unhold`) only with his words: `--words-file` carries them as the
  * `captain_words` of the done or lane-move call. The API has no route to
  * delete a row, drop an edge or reopen a closed row, so those verbs return a
@@ -158,13 +164,41 @@ interface FtShow {
 
 const CLOSED_LANES = new Set(["done", "dropped"]);
 const OPEN_LANES = [
-  "inbox",
+  "intake",
   "ready",
-  "active",
-  "captain",
+  "running",
+  "needs_you",
+  "waiting",
   "scheduled",
   "parked",
+  "noticed",
+  "ideas",
 ];
+
+/** Lanes that hold a `wake_at` and wake on it. */
+const DATED_LANES = new Set(["scheduled", "waiting"]);
+
+/** Open rows nobody has put on the fleet's queue: the front door and the two discovery shelves. */
+const TRIAGE_LANES = new Set(["intake", "noticed", "ideas"]);
+
+/**
+ * Refuse a row whose lane this client does not know. Reading it as queued
+ * would dispatch it and reading it as done would lose it, so a server that
+ * speaks other lane names stops the command. A claim's generation is shown
+ * only once, so the refusal carries it.
+ */
+function requireKnownLane(row: FtRow, claim?: FtClaim | null): void {
+  if (OPEN_LANES.includes(row.lane) || CLOSED_LANES.has(row.lane)) return;
+  const claimed = claim?.generation ? ` (claim ${claim.generation})` : "";
+  throw new AxiError(
+    `Fleet Tasks has "${row.id}"${claimed} in lane "${row.lane}", which this tasks-axi does not know`,
+    "UNSUPPORTED",
+    [
+      `Known lanes: ${[...OPEN_LANES, ...CLOSED_LANES].join(", ")}`,
+      "Update tasks-axi or the Fleet Tasks server, whichever is older",
+    ],
+  );
+}
 
 /** Columns copied into `meta` when present (lane always is). */
 const META_COLUMNS = [
@@ -179,6 +213,8 @@ const META_COLUMNS = [
   "brain_slug",
   "brain_written_at",
   "wake_at",
+  "waiting_on",
+  "action_type",
   "due_at",
   "expires_at",
   "batch_tag",
@@ -258,8 +294,11 @@ const REL_TO_DEP: Record<string, DepType> = {
 };
 
 const LANE_HOLD_FALLBACK: Record<string, string> = {
-  inbox: "in the Fleet Tasks inbox lane, awaiting triage",
-  captain: "captain call",
+  intake: "in the Fleet Tasks intake lane, awaiting triage",
+  noticed: "on the Fleet Tasks noticed shelf, awaiting review",
+  ideas: "on the Fleet Tasks ideas shelf, awaiting a build or skip",
+  needs_you: "captain call",
+  waiting: "waiting on someone outside",
   scheduled: "scheduled",
   parked: "parked",
 };
@@ -312,26 +351,33 @@ function evidenceApplied(row: FtRow, evidence: CloseEvidence): boolean {
 
 function isCaptainRow(row: FtRow): boolean {
   return (
-    row.lane === "captain" || row.kind === "captain" || row.owner === "arjun"
+    row.lane === "needs_you" || row.kind === "captain" || row.owner === "arjun"
   );
 }
 
 function holdOf(row: FtRow, today: string): Hold | undefined {
   if (!(row.lane in LANE_HOLD_FALLBACK)) return undefined;
   const opts = row.options_json ?? {};
+  const waitingOn =
+    row.lane === "waiting" && row.waiting_on
+      ? `waiting on ${row.waiting_on}`
+      : undefined;
   // A captain call's reason is its question; any other hold's is the note
-  // `hold` wrote, so a leftover question never masks a newer hold.
+  // `hold` wrote, else whom it waits on, so a leftover question never masks a
+  // newer hold.
   const order = isCaptainRow(row)
-    ? [opts.ask, opts.note]
-    : [opts.note, opts.ask];
+    ? [opts.ask, opts.note, waitingOn]
+    : [opts.note, waitingOn, opts.ask];
   const text = order.find(
     (v): v is string => typeof v === "string" && v.trim() !== "",
   );
   const hold: Hold = { reason: text ?? LANE_HOLD_FALLBACK[row.lane] };
-  if (row.lane === "inbox") {
+  if (TRIAGE_LANES.has(row.lane)) {
     hold.kind = "external";
-  } else if (row.lane === "captain" || isCaptainRow(row)) {
+  } else if (isCaptainRow(row)) {
     hold.kind = "captain";
+  } else if (row.lane === "waiting") {
+    hold.kind = "external";
   } else if (isHoldKind(opts.hold_kind)) {
     hold.kind = opts.hold_kind;
   } else {
@@ -340,7 +386,7 @@ function holdOf(row: FtRow, today: string): Hold | undefined {
   // A hold-until date ends the hold on that day, but the lane holds the row
   // until the server wakes it, so only a date still ahead is a true gate.
   const wake = dateOf(row.wake_at);
-  if (row.lane === "scheduled" && wake && wake > today) hold.until = wake;
+  if (DATED_LANES.has(row.lane) && wake && wake > today) hold.until = wake;
   return hold;
 }
 
@@ -375,7 +421,7 @@ function stateOf(
   claim?: FtClaim | null,
   nowMs = Date.now(),
 ): State {
-  if (lane === "active") {
+  if (lane === "running") {
     const expires = claim?.lease_expires_at
       ? Date.parse(claim.lease_expires_at)
       : Number.NaN;
@@ -415,6 +461,7 @@ export function rowToTask(
   nowMs: number = Date.now(),
 ): Task {
   const claim = extra.claim !== undefined ? extra.claim : row.claim;
+  requireKnownLane(row, claim);
   const task: Task = {
     id: row.id,
     title: row.title,
@@ -469,7 +516,14 @@ function ftPriority(priority: number): string {
 
 /** Where a structured hold puts a row: its lane, wake time, owner and options. */
 interface HoldPlacement {
-  lane: "captain" | "inbox" | "parked" | "scheduled";
+  lane:
+    | "needs_you"
+    | "intake"
+    | "noticed"
+    | "ideas"
+    | "waiting"
+    | "parked"
+    | "scheduled";
   wake_at?: string;
   owner?: "arjun";
   /**
@@ -481,8 +535,8 @@ interface HoldPlacement {
 
 /**
  * The reason prefix of firstmate's intake hold: an undated external hold that
- * means the row waits for triage. That is what the inbox lane is (and how an
- * inbox row reads back), so the hold places the row there, not in parked.
+ * means the row waits for triage. That is what the triage lanes are (and how
+ * their rows read back), so the hold places the row there, not in parked.
  */
 const INTAKE_REASON_PREFIX = "intake: ";
 
@@ -494,7 +548,25 @@ function isIntakeHold(hold: Hold): boolean {
   );
 }
 
-function holdPlacement(hold: Hold): HoldPlacement {
+/** The columns of a row that decide where a hold places it. */
+type HeldRow = Pick<FtRow, "kind"> & { lane?: string; waiting_on?: unknown };
+
+/**
+ * The triage lane an intake hold keeps a row in. A new row and one still at
+ * the front door belong in intake, where triage routes them; any other row
+ * was triaged once, so it goes to the shelf that holds its kind.
+ */
+function triageLane(row: HeldRow): "intake" | "noticed" | "ideas" {
+  if (row.lane === undefined || row.lane === "intake") return "intake";
+  if (row.kind === "noticed") return "noticed";
+  return row.kind === "idea" ? "ideas" : "intake";
+}
+
+function holdPlacement(
+  hold: Hold,
+  row: HeldRow,
+  today: string = currentLocalDate(),
+): HoldPlacement {
   const options: HoldPlacement["options"] = {
     note: hold.reason,
     hold_kind: null,
@@ -503,12 +575,22 @@ function holdPlacement(hold: Hold): HoldPlacement {
   if (hold.kind === "captain") {
     options.ask = hold.reason;
     placement = {
-      lane: hold.until ? "scheduled" : "captain",
+      lane: hold.until ? "scheduled" : "needs_you",
       owner: "arjun",
       options,
     };
   } else if (isIntakeHold(hold)) {
-    placement = { lane: "inbox", options };
+    placement = { lane: triageLane(row), options };
+  } else if (
+    hold.kind === "external" &&
+    hold.until &&
+    hold.until > today &&
+    row.waiting_on
+  ) {
+    // The row names whom it waits on, so a date ahead is its next follow-up.
+    // The server moves any other date of a wait a week out, so a date already
+    // here goes to scheduled, which wakes on it.
+    placement = { lane: "waiting", options };
   } else {
     // The lane implies future (scheduled) or parked; store any other kind.
     const laneKind = hold.until ? "future" : "parked";
@@ -592,7 +674,7 @@ export function taskInputToRow(input: TaskInput): Record<string, unknown> {
 
   const hold = input.hold;
   if (hold) {
-    const placement = holdPlacement(hold);
+    const placement = holdPlacement(hold, { kind: input.kind ?? "task" });
     if (placement.owner) body.owner = placement.owner;
     // A dated hold reaches `scheduled` through wake_at; the server picks it.
     if (!hold.until) body.lane = placement.lane;
@@ -645,6 +727,9 @@ function patchIsSatisfied(row: FtRow, patch: TaskPatch): boolean {
 interface ApiErrorBody {
   error?: string;
   message?: string;
+  /** With `lane_renamed`: the old lane name the request used, and its new ones. */
+  lane?: string;
+  renamed_to?: string[];
 }
 
 export class FleetTasksStore implements Store {
@@ -903,6 +988,15 @@ export class FleetTasksStore implements Store {
   ): AxiError {
     const detail = `${body.error ?? "error"}: ${body.message ?? "no message"}`;
     const message = `Fleet Tasks refused ${method} ${path} (${status} ${detail})`;
+    if (status === 400 && body.error === "lane_renamed") {
+      const names = Array.isArray(body.renamed_to) ? body.renamed_to : [];
+      return new AxiError(message, "VALIDATION_ERROR", [
+        ...(body.lane && names.length > 0
+          ? [`Lane ${body.lane} is now ${names.join(" or ")}`]
+          : []),
+        "If you did not name the old lane, this tasks-axi is out of date: check `tasks-axi --version`",
+      ]);
+    }
     if (status === 400) return new AxiError(message, "VALIDATION_ERROR");
     if (status === 404) return new AxiError(message, "NOT_FOUND");
     if (status === 409) return new AxiError(message, "CONFLICT");
@@ -925,7 +1019,10 @@ export class FleetTasksStore implements Store {
   private async show(id: string): Promise<FtShow | null> {
     try {
       const shown = await this.request<FtShow>("GET", this.taskPath(id));
-      return shown.task ? shown : null;
+      if (!shown.task) return null;
+      // Before any write, so a row in a lane this client misreads stays put.
+      requireKnownLane(shown.task);
+      return shown;
     } catch (err) {
       if (err instanceof AxiError && err.code === "NOT_FOUND") return null;
       throw err;
@@ -1060,7 +1157,7 @@ export class FleetTasksStore implements Store {
   async list(query: TaskQuery): Promise<{ items: Task[]; total: number }> {
     const lanes: (string | undefined)[] =
       query.state === "in_flight"
-        ? ["active"]
+        ? ["running"]
         : query.state === "done"
           ? ["done", "dropped"]
           : query.state === "queued"
@@ -1137,7 +1234,7 @@ export class FleetTasksStore implements Store {
         );
       }
     }
-    // Re-read: the server picks the lane (operator filings land in inbox). A
+    // Re-read: the server picks the lane (operator filings land in intake). A
     // failed re-read falls back to the create response, which alone carries a
     // start-active claim's one-time generation.
     let shown: FtShow;
@@ -1283,7 +1380,9 @@ export class FleetTasksStore implements Store {
       if (move && patch.captainWords) move.captain_words = patch.captainWords;
       if (move) this.expectedHome(move);
       if (move) {
-        const placement = patch.hold ? holdPlacement(patch.hold) : undefined;
+        const placement = patch.hold
+          ? holdPlacement(patch.hold, row, this.today())
+          : undefined;
         const options = optionsWithHold(
           (edit.options_json ?? row.options_json) as
             | Record<string, unknown>
@@ -1301,10 +1400,14 @@ export class FleetTasksStore implements Store {
         if (placement?.owner && row.owner !== placement.owner) {
           edit.owner = placement.owner;
         }
-        // An intake hold means nothing outside inbox, so the store refuses
+        // An intake hold means nothing outside triage, so the store refuses
         // its reason (409 lane_mismatch) if the row left since it was read.
-        if (placement?.lane === "inbox" && Object.keys(edit).length > 0) {
-          edit.expected_lane = "inbox";
+        if (
+          placement &&
+          TRIAGE_LANES.has(placement.lane) &&
+          Object.keys(edit).length > 0
+        ) {
+          edit.expected_lane = placement.lane;
         }
         changed.add("hold");
       }
@@ -1346,18 +1449,18 @@ export class FleetTasksStore implements Store {
   }
 
   /**
-   * A deferred captain call whose wake date has passed shows the same hold as
-   * a live one until the gardener wakes it, so an undated captain hold on a
-   * row still in scheduled is not yet in place: it brings the call back.
-   * An intake hold an older build parked is not in place until it is in inbox.
+   * A deferred or waiting captain call whose wake date has passed shows the
+   * same hold as a live one until the gardener wakes it, so an undated captain
+   * hold on a row still in a dated lane is not yet in place: it brings the
+   * call back. An intake hold an older build parked is not in place until the
+   * row is in its triage lane.
    */
   holdInPlace(task: Task, hold: Hold): boolean {
-    if (isIntakeHold(hold)) return task.meta?.lane === "inbox";
-    return !(
-      task.meta?.lane === "scheduled" &&
-      hold.kind === "captain" &&
-      !hold.until
-    );
+    const lane = String(task.meta?.lane);
+    if (isIntakeHold(hold)) {
+      return lane === triageLane({ lane, kind: task.kind ?? "task" });
+    }
+    return !(DATED_LANES.has(lane) && hold.kind === "captain" && !hold.until);
   }
 
   /**
@@ -1374,13 +1477,13 @@ export class FleetTasksStore implements Store {
     if (CLOSED_LANES.has(row.lane)) {
       throw unsupported("holding a closed task", FLEET_TASKS_BACKEND);
     }
-    // A live captain call may take a new reason, and a deferred one may come
-    // back before its date (the store lets a superuser move a captain call
-    // into the captain lane without words); either way it stays a live captain
+    // A live captain call may take a new reason, and a deferred or waiting one
+    // may come back before its date (the store lets a superuser move a captain
+    // call into needs_you without words); either way it stays a live captain
     // hold. Deferring, lifting or re-kinding it is his answer, which needs his
     // words.
     const liveCaptainHold =
-      (row.lane === "captain" || row.lane === "scheduled") &&
+      (row.lane === "needs_you" || DATED_LANES.has(row.lane)) &&
       hold !== null &&
       hold.kind === "captain" &&
       !hold.until;
@@ -1403,7 +1506,7 @@ export class FleetTasksStore implements Store {
       if (!task.hold) return undefined;
       return { lane: "ready", expected_lane: row.lane, reason: "unhold" };
     }
-    const placement = holdPlacement(hold);
+    const placement = holdPlacement(hold, row, this.today());
     const move: Record<string, unknown> = {
       lane: placement.lane,
       expected_lane: row.lane,
