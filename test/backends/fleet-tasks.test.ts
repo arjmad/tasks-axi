@@ -854,6 +854,23 @@ describe("fleet-tasks read mapping", () => {
       await blockCommand(["c-1", "--by", "d-1", "--json"], ctxFor()),
     ) as { task: { blocked: boolean } };
     expect(blocked.task.blocked).toBe(true);
+    // Someone else links the same blocker between this command's two reads.
+    const ctx = ctxFor();
+    const addDep = ctx.store.addDep.bind(ctx.store);
+    ctx.store.addDep = (id, dep) => {
+      stub.deps.push({
+        task_id: id,
+        depends_on_id: dep.id,
+        rel_type: "blocks",
+      });
+      return addDep(id, dep);
+    };
+    expect(
+      JSON.parse(await blockCommand(["b-1", "--by", "d-1", "--json"], ctx)),
+    ).toMatchObject({
+      already: true,
+      task: { blocked: true, blocked_by: ["d-1"] },
+    });
     // A read of the whole backlog still refuses.
     await expect(listCommand([], ctxFor())).rejects.toMatchObject({
       code: "UNSUPPORTED",

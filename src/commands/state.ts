@@ -472,9 +472,11 @@ export async function blockCommand(
   await requireExistingBlocker(store, by);
   const dep: Dep = { type: "blocked-by", id: by };
   const added = await store.addDep(id, dep);
-  const written = added
-    ? { ...current, deps: [...current.deps, dep] }
-    : current;
+  // Added here or by someone else since the read, the edge is stored by now.
+  const listed = current.deps.some((d) => d.type === dep.type && d.id === by);
+  const written = listed
+    ? current
+    : { ...current, deps: [...current.deps, dep] };
 
   // A store scoped to one home may not list the task (a handoff may have
   // moved it since the write), so its receipt reads it again by id, in any
