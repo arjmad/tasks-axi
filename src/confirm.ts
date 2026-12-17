@@ -10,8 +10,10 @@
  */
 
 import { activeBlockers, isHoldActive } from "./derive.js";
+import { AxiError } from "./errors.js";
 import type { State, Task } from "./model.js";
 import { clonePublicFollowup } from "./public-followup.js";
+import type { Store } from "./store.js";
 import { renderHelp, renderOutput } from "./toon.js";
 
 const STATE_LABELS: Record<State, string> = {
@@ -54,20 +56,35 @@ export function claimNote(task: Task): string {
 }
 
 /**
- * The backlog to render a just-written task against. When the write handed
- * back a one-time claim generation, a failed follow-up read falls back to the
- * task alone so that generation is still printed; any other failure throws.
+ * The backlog to render a just-written task against. The write is already
+ * stored, so two failed follow-up reads fall back to the task and its own
+ * blockers: one after a write that handed back a one-time claim generation,
+ * which must still be printed, and one the backend cannot represent
+ * (UNSUPPORTED, such as another row in an unknown lane), which a retry would
+ * not fix. Any other failure throws.
  */
 export async function listAfterWrite(
-  store: { list(query: object): Promise<{ items: Task[] }> },
+  store: Pick<Store, "list" | "get">,
   task: Task,
 ): Promise<Task[]> {
   try {
     return (await store.list({})).items;
   } catch (err) {
-    if (claimNote(task) === "") throw err;
-    return [task];
+    const unreadable = err instanceof AxiError && err.code === "UNSUPPORTED";
+    if (!unreadable && claimNote(task) === "") throw err;
   }
+  const all = [task];
+  for (const dep of task.deps) {
+    if (dep.type !== "blocked-by") continue;
+    try {
+      const blocker = await store.get(dep.id, { anyHome: true });
+      if (blocker) all.push(blocker);
+    } catch {
+      // A blocker that cannot be read counts as open.
+      dep.open = true;
+    }
+  }
+  return all;
 }
 
 export function renderConfirm(message: string): string {
