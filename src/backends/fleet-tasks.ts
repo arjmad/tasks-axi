@@ -1019,10 +1019,7 @@ export class FleetTasksStore implements Store {
   private async show(id: string): Promise<FtShow | null> {
     try {
       const shown = await this.request<FtShow>("GET", this.taskPath(id));
-      if (!shown.task) return null;
-      // Before any write, so a row in a lane this client misreads stays put.
-      requireKnownLane(shown.task);
-      return shown;
+      return shown.task ? shown : null;
     } catch (err) {
       if (err instanceof AxiError && err.code === "NOT_FOUND") return null;
       throw err;
@@ -1056,6 +1053,8 @@ export class FleetTasksStore implements Store {
         [`Act on it from home ${shown.task.home ?? MAIN_HOME}, which holds it`],
       );
     }
+    // Before any write, so a row in a lane this client misreads stays put.
+    requireKnownLane(shown.task);
     return shown;
   }
 
@@ -1099,6 +1098,8 @@ export class FleetTasksStore implements Store {
     // The API has no paging, so a capped read of all open work is split by
     // lane, which lifts the cap to one per lane.
     if (!lane) {
+      // The split asks for known lanes only, so it would drop any other row.
+      for (const row of rows) requireKnownLane(row, row.claim);
       const perLane: FtRow[] = [];
       for (const open of OPEN_LANES) {
         perLane.push(...(await this.listRows(open, query)));
@@ -1400,11 +1401,12 @@ export class FleetTasksStore implements Store {
         if (placement?.owner && row.owner !== placement.owner) {
           edit.owner = placement.owner;
         }
-        // An intake hold means nothing outside triage, so the store refuses
-        // its reason (409 lane_mismatch) if the row left since it was read.
+        // An intake hold means nothing outside triage, nor a wait's outside
+        // waiting, so the store refuses its reason (409 lane_mismatch) if the
+        // row left since.
         if (
           placement &&
-          TRIAGE_LANES.has(placement.lane) &&
+          (TRIAGE_LANES.has(placement.lane) || placement.lane === "waiting") &&
           Object.keys(edit).length > 0
         ) {
           edit.expected_lane = placement.lane;
@@ -1452,15 +1454,19 @@ export class FleetTasksStore implements Store {
    * A deferred or waiting captain call whose wake date has passed shows the
    * same hold as a live one until the gardener wakes it, so an undated captain
    * hold on a row still in a dated lane is not yet in place: it brings the
-   * call back. An intake hold an older build parked is not in place until the
-   * row is in its triage lane.
+   * call back. No undated hold is in place in waiting, which always wakes. An
+   * intake hold an older build parked is not in place until the row is in its
+   * triage lane.
    */
   holdInPlace(task: Task, hold: Hold): boolean {
     const lane = String(task.meta?.lane);
     if (isIntakeHold(hold)) {
       return lane === triageLane({ lane, kind: task.kind ?? "task" });
     }
-    return !(DATED_LANES.has(lane) && hold.kind === "captain" && !hold.until);
+    if (hold.until) return true;
+    return (
+      lane !== "waiting" && !(lane === "scheduled" && hold.kind === "captain")
+    );
   }
 
   /**

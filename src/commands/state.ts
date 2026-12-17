@@ -254,7 +254,7 @@ export async function doneCommand(
       changed = result.changed.length > 0;
     }
     const pruned = await pruneDone(store, keep, noPrune);
-    const all = (await store.list({})).items;
+    const all = await listAfterWrite(store, task);
     return renderMutation({
       json,
       confirm: `done ${id} already -> ${stateLabel(task.state)}${doneExtras(pr, report)}${prunedNote(pruned)}`,
@@ -280,7 +280,7 @@ export async function doneCommand(
 
   const task = await store.transition(id, "done", opts);
   const pruned = await pruneDone(store, keep, noPrune);
-  const all = (await store.list({})).items;
+  const all = await listAfterWrite(store, task);
 
   return renderMutation({
     json,
@@ -364,7 +364,7 @@ export async function reopenCommand(
 
   const already = current.state === "queued";
   const task = already ? current : await store.transition(id, "queued");
-  const all = (await store.list({})).items;
+  const all = await listAfterWrite(store, task);
   return renderMutation({
     json,
     confirm: already
@@ -472,15 +472,18 @@ export async function blockCommand(
   await requireExistingBlocker(store, by);
   const dep: Dep = { type: "blocked-by", id: by };
   const added = await store.addDep(id, dep);
+  const written = added
+    ? { ...current, deps: [...current.deps, dep] }
+    : current;
 
   // A store scoped to one home may not list the task (a handoff may have
   // moved it since the write), so its receipt reads it again by id, in any
   // home, rather than reuse the pre-write copy.
-  const all = (await store.list({})).items;
+  const all = await listAfterWrite(store, written);
   const task =
     all.find((t) => t.id === id) ??
     (await store.get(id, { anyHome: true })) ??
-    current;
+    written;
   return renderMutation({
     json,
     confirm: added
@@ -573,7 +576,7 @@ export async function holdCommand(
     sameHold(current.hold, hold) &&
     (store.holdInPlace?.(current, hold) ?? true);
   const task = already ? current : (await store.update(id, { hold })).task;
-  const all = (await store.list({})).items;
+  const all = await listAfterWrite(store, task);
   return renderMutation({
     json,
     confirm: already
@@ -631,7 +634,7 @@ export async function unholdCommand(
   const patch: TaskPatch = { hold: null };
   if (words !== undefined) patch.captainWords = words;
   const task = already ? current : (await store.update(id, patch)).task;
-  const all = (await store.list({})).items;
+  const all = await listAfterWrite(store, task);
   return renderMutation({
     json,
     confirm: already

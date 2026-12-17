@@ -836,6 +836,48 @@ describe("fleet-tasks read mapping", () => {
     expect(stub.writes()).toEqual([]);
   });
 
+  it("still confirms a write when another row is in an unknown lane", async () => {
+    stub.role = "superuser";
+    for (const id of ["a-1", "b-1", "c-1", "d-1"]) stub.row({ id });
+    stub.row({ id: "legacy-1", lane: "captain" });
+    expect(await doneCommand(["a-1", "--note", "checked"], ctxFor())).toContain(
+      "ok: done a-1",
+    );
+    expect(
+      await holdCommand(["b-1", "--reason", "r", "--kind", "parked"], ctxFor()),
+    ).toContain("ok: hold b-1");
+    expect(await unholdCommand(["b-1"], ctxFor())).toContain("ok: unhold b-1");
+    expect(await updateCommand(["b-1", "--title", "new"], ctxFor())).toContain(
+      "ok: updated b-1",
+    );
+    const blocked = JSON.parse(
+      await blockCommand(["c-1", "--by", "d-1", "--json"], ctxFor()),
+    ) as { task: { blocked: boolean } };
+    expect(blocked.task.blocked).toBe(true);
+    // A read of the whole backlog still refuses.
+    await expect(listCommand([], ctxFor())).rejects.toMatchObject({
+      code: "UNSUPPORTED",
+    });
+  });
+
+  it("answers another home's row as absent whatever its lane", async () => {
+    stub.row({ id: "mate-1", lane: "captain", home: "secondmate" });
+    const store = new FleetTasksStore({ url: stub.url, home: "main" });
+    expect(await store.get("mate-1")).toBeNull();
+    await expect(store.transition("mate-1", "done")).rejects.toMatchObject({
+      code: "NOT_FOUND",
+    });
+  });
+
+  it("refuses an unknown lane in a capped read before splitting it", async () => {
+    stub.row({ id: "r-1", lane: "ready" });
+    stub.row({ id: "c-1", lane: "captain" });
+    const store = new FleetTasksStore({ url: stub.url, listCap: 2 });
+    await expect(store.list({ state: "queued" })).rejects.toThrow(
+      /"c-1" in lane "captain"/,
+    );
+  });
+
   it("keeps a claim's one-time generation in the unknown-lane refusal", () => {
     expect(() =>
       rowToTask(
@@ -1749,8 +1791,22 @@ describe("fleet-tasks edits and holds", () => {
     }
     expect(stub.rows.get("w-3")?.lane).toBe("scheduled");
 
+    // Overdue, the wait shows no date, yet an undated hold still parks it.
+    stub.rows.get("w-1")!.wake_at = localNoon("2026-12-09");
     await hold("w-1");
     expect(stub.rows.get("w-1")?.lane).toBe("parked");
+
+    // Parked by someone else after the read, it keeps that hold's reason.
+    stub.row({ id: "w-4", lane: "ready", waiting_on: "the carrier" });
+    stub.beforeEdit = (row) => {
+      row.lane = "parked";
+      row.options_json = { note: "load", hold_kind: "load" };
+    };
+    await expect(hold("w-4", "--until", "2026-12-20")).rejects.toThrow(
+      /parked/,
+    );
+    stub.beforeEdit = undefined;
+    expect((await store.get("w-4"))?.hold?.reason).toBe("load");
     await unholdCommand(["w-2"], ctxFor());
     expect(stub.rows.get("w-2")?.lane).toBe("ready");
   });

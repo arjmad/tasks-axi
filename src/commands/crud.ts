@@ -396,7 +396,7 @@ export async function addCommand(
       );
     }
     if (existing) {
-      const all = (await store.list({})).items;
+      const all = await listAfterWrite(store, existing);
       return renderMutation({
         json,
         confirm: `add ${id} already exists -> ${stateLabel(existing.state)}`,
@@ -697,7 +697,9 @@ export async function updateCommand(
   // follow-up this home could run
   const moved = !already && meta?.home !== undefined;
   const all =
-    moved && store.capabilities().home ? [task] : (await store.list({})).items;
+    moved && store.capabilities().home
+      ? [task]
+      : await listAfterWrite(store, task);
   return renderMutation({
     json,
     confirm: already
