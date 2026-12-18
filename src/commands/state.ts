@@ -70,7 +70,7 @@ examples:
 
 export const PAUSE_HELP = `usage: tasks-axi pause <id> --on <call-id>
 Mark this session's own claim on an in-flight task as waiting on one of the
-captain's open calls (fleet-tasks). The lease still runs, so keep renewing it.
+captain's open calls (fleet-tasks; idempotent). The lease still runs, so keep renewing it.
 The store takes the mark off when the call is answered; \`resume\` takes it
 off sooner. Needs TASKS_AXI_FLEET_TASKS_CLAIM, the generation start printed.
 The call must be open and in the same home as the task.
@@ -265,12 +265,21 @@ export async function pauseCommand(
       store.capabilities().backend,
     );
   }
-  const claim = await store.pause(id, call);
+  const { claim, already } = await store.pause(id, call);
   return renderMutation({
     json,
-    confirm: `pause ${id} -> paused on ${call}`,
-    already: false,
-    jsonPayload: { ok: true, action: "pause", id, paused_on: call, claim },
+    confirm: already
+      ? `pause ${id} already paused on ${call}`
+      : `pause ${id} -> paused on ${call}`,
+    already,
+    jsonPayload: {
+      ok: true,
+      action: "pause",
+      ...(already ? { already: true } : {}),
+      id,
+      paused_on: call,
+      claim,
+    },
     suggestions: [],
   });
 }
@@ -295,12 +304,18 @@ export async function resumeCommand(
       store.capabilities().backend,
     );
   }
-  const claim = await store.resume(id);
+  const { claim, already } = await store.resume(id);
   return renderMutation({
     json,
-    confirm: `resume ${id} -> active`,
-    already: false,
-    jsonPayload: { ok: true, action: "resume", id, claim },
+    confirm: already ? `resume ${id} already active` : `resume ${id} -> active`,
+    already,
+    jsonPayload: {
+      ok: true,
+      action: "resume",
+      ...(already ? { already: true } : {}),
+      id,
+      claim,
+    },
     suggestions: [],
   });
 }
@@ -696,15 +711,19 @@ export async function holdCommand(
     ...(kind !== undefined ? { kind } : {}),
     ...(until !== undefined ? { until } : {}),
   };
-  const already =
+  const held =
     sameHold(current.hold, hold) &&
-    (store.holdInPlace?.(current, hold) ?? true) &&
+    (store.holdInPlace?.(current, hold) ?? true);
+  const already =
+    held &&
     (actionType === undefined || current.meta?.action_type === actionType);
+  // A hold already in place takes only the new action type, so its stored
+  // question and note stay as they are.
   const task = already
     ? current
     : (
         await store.update(id, {
-          hold,
+          ...(held ? {} : { hold }),
           ...(actionType !== undefined ? { actionType } : {}),
         })
       ).task;

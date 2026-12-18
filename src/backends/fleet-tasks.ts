@@ -21,6 +21,7 @@ import { PR_URL_EXPECTED } from "../pr-url.js";
 import type {
   Capabilities,
   CaptainAnswer,
+  ClaimMark,
   CloseEvidence,
   GetOptions,
   Store,
@@ -1418,11 +1419,13 @@ export class FleetTasksStore implements Store {
           }
           if (move.lane !== row.lane) {
             move.action_type = patch.actionType;
-          } else if (row.action_type !== patch.actionType) {
-            // Only a call still in his lane keeps an action type, so the
-            // store refuses the edit (409 lane_mismatch) if he answered it.
-            edit.action_type = patch.actionType;
-            edit.expected_lane = "needs_you";
+          } else {
+            if (row.action_type !== patch.actionType) {
+              edit.action_type = patch.actionType;
+            }
+            // The call is live, so the store refuses its edit (409
+            // lane_mismatch) if he answered it meanwhile.
+            if (Object.keys(edit).length > 0) edit.expected_lane = "needs_you";
           }
         }
         // An intake hold means nothing outside triage, nor a wait's outside
@@ -1436,6 +1439,23 @@ export class FleetTasksStore implements Store {
           edit.expected_lane = placement.lane;
         }
         changed.add("hold");
+      }
+    }
+
+    // An action type with no hold changes only what a live call asks of him:
+    // its question and note stay, and a call he answered since is refused,
+    // here or by the store (409 lane_mismatch), never moved back to him.
+    if (patch.actionType !== undefined && patch.hold === undefined) {
+      if (row.lane !== "needs_you") {
+        throw new AxiError(
+          `Task "${id}" is in ${row.lane}, so it is not a live captain call and takes no action type`,
+          "CONFLICT",
+        );
+      }
+      if (row.action_type !== patch.actionType) {
+        edit.action_type = patch.actionType;
+        edit.expected_lane = "needs_you";
+        changed.add("meta");
       }
     }
 
@@ -1658,8 +1678,8 @@ export class FleetTasksStore implements Store {
    * takes the mark off when the call leaves his lane, and refuses a target
    * that is not an open call in the claimed row's own home.
    */
-  async pause(id: string, on: string): Promise<Record<string, unknown>> {
-    return this.claimMark(id, "pause", { paused_on: on });
+  async pause(id: string, on: string): Promise<ClaimMark> {
+    return this.claimMark(id, "pause", { paused_on: on }, on);
   }
 
   /**
@@ -1667,20 +1687,22 @@ export class FleetTasksStore implements Store {
    * POST /api/tasks/:id/resume. A claim the server already resumed (the call
    * was answered) changes nothing.
    */
-  async resume(id: string): Promise<Record<string, unknown>> {
-    return this.claimMark(id, "resume", {});
+  async resume(id: string): Promise<ClaimMark> {
+    return this.claimMark(id, "resume", {}, null);
   }
 
   /**
    * A pause or resume of this session's own claim, named by the generation
    * `start` printed. The route's own receipt is the result, as with `renew`,
-   * and the generation is never printed again.
+   * and the generation is never printed again. `already` when the claim read
+   * that way before the call, which the store then leaves as it is.
    */
   private async claimMark(
     id: string,
     action: "pause" | "resume",
     payload: Record<string, unknown>,
-  ): Promise<Record<string, unknown>> {
+    want: string | null,
+  ): Promise<ClaimMark> {
     if (!this.claimGeneration) {
       throw new AxiError(
         `${action} ${id} needs the claim generation start printed`,
@@ -1690,6 +1712,8 @@ export class FleetTasksStore implements Store {
         ],
       );
     }
+    const before = (await this.requireShow(id)).claim;
+    const already = Boolean(before) && (before?.paused_on ?? null) === want;
     const body = await this.request<{ claim: FtClaim }>(
       "POST",
       this.taskPath(id, action),
@@ -1698,7 +1722,7 @@ export class FleetTasksStore implements Store {
     const claim: Record<string, unknown> = { ...body.claim };
     delete claim.generation;
     delete claim.session_ref;
-    return claim;
+    return { claim, already };
   }
 
   /**

@@ -1462,10 +1462,12 @@ describe("fleet-tasks writes", () => {
     );
     expect(out).toContain("ok: pause work-1 -> paused on call-1");
     expect(out).not.toContain("gen-1");
-    // The pause's own receipt is the result: no other request is made.
+    // One read (was it paused already?), then the pause, whose own receipt
+    // is the result.
     expect(
       stub.requests.slice(before).map((r) => [r.method, r.url, r.body]),
     ).toEqual([
+      ["GET", "/api/tasks/work-1", undefined],
       [
         "POST",
         "/api/tasks/work-1/pause",
@@ -1473,6 +1475,13 @@ describe("fleet-tasks writes", () => {
       ],
     ]);
     expect(stub.claims.get("work-1")?.paused_on).toBe("call-1");
+    // The same pause again changes nothing and says so.
+    const again = await pauseCommand(
+      ["work-1", "--on", "call-1"],
+      ctxFor({ claim: "gen-1" }),
+    );
+    expect(again).toContain("ok: pause work-1 already paused on call-1");
+    expect(again).toContain("already: true");
 
     // A paused claim still renews: the lease runs while its holder waits.
     await renewCommand(["work-1"], ctxFor({ claim: "gen-1" }));
@@ -1507,10 +1516,37 @@ describe("fleet-tasks writes", () => {
     expect(stub.writes().at(-1)?.body).toEqual({ generation: "gen-1" });
     // An unpaused task's detail carries no paused_on line.
     expect(await showCommand(["work-1"], ctxFor())).not.toContain("paused_on");
-    // A second resume changes nothing and still succeeds.
+    expect(json.already).toBeUndefined();
+    // A second resume changes nothing and says so.
+    const second = await resumeCommand(["work-1"], ctxFor({ claim: "gen-1" }));
+    expect(second).toContain("ok: resume work-1 already active");
+    expect(second).toContain("already: true");
     expect(
-      await resumeCommand(["work-1"], ctxFor({ claim: "gen-1" })),
-    ).toContain("ok: resume work-1 -> active");
+      JSON.parse(
+        await resumeCommand(["work-1", "--json"], ctxFor({ claim: "gen-1" })),
+      ).already,
+    ).toBe(true);
+  });
+
+  it("shows no pause on a claim whose lease lapsed", async () => {
+    stub.row({ id: "work-1", lane: "ready" });
+    stub.row({ id: "call-1", lane: "needs_you", kind: "captain" });
+    await startCommand(["work-1"], ctxFor());
+    await pauseCommand(
+      ["work-1", "--on", "call-1"],
+      ctxFor({ claim: "gen-1" }),
+    );
+    // The holder died: the lease lapsed and the store has not reaped it yet.
+    (stub.claims.get("work-1") as StubClaim).lease_expires_at =
+      "2026-12-10T11:00:00.000Z";
+    const shown = await showCommand(["work-1"], ctxFor());
+    expect(shown).toContain("state: queued");
+    expect(shown).not.toContain("paused_on");
+    const listed = await listCommand(
+      ["--state", "queued", "--fields", "paused_on"],
+      ctxFor(),
+    );
+    expect(listed).toMatch(/work-1,queued,.*,"?-"?$/m);
   });
 
   it("refuses a pause or resume the store would not take", async () => {
@@ -2554,6 +2590,83 @@ describe("fleet-tasks edits and holds", () => {
     ).toEqual({ action_type: "interrupt", expected_lane: "needs_you" });
     expect(stub.rows.get("c-2")?.action_type).toBe("interrupt");
     expect(stub.writes().length).toBe(2);
+  });
+
+  it("changes only the action type of a hold already in place", async () => {
+    stub.role = "superuser";
+    stub.row({
+      id: "call-1",
+      lane: "needs_you",
+      kind: "captain",
+      owner: "arjun",
+      action_type: "decision",
+      options_json: { ask: "A or B?", note: "Keep the original quote" },
+    });
+    const args = [
+      "call-1",
+      "--reason",
+      "A or B?",
+      "--kind",
+      "captain",
+      "--action-type",
+      "interrupt",
+      "--json",
+    ];
+    const out = JSON.parse(await holdCommand(args, ctxFor()));
+    expect(out.ok).toBe(true);
+    expect(out.task.meta.action_type).toBe("interrupt");
+    expect(stub.writes()).toEqual([]);
+    const edits = () =>
+      stub.requests
+        .filter((r) => r.method === "POST" && r.url.endsWith("/edit"))
+        .map((r) => r.body);
+    // The question and its note are not rewritten.
+    expect(edits()).toEqual([
+      { action_type: "interrupt", expected_lane: "needs_you" },
+    ]);
+    expect(stub.rows.get("call-1")?.options_json).toEqual({
+      ask: "A or B?",
+      note: "Keep the original quote",
+    });
+
+    // A new reason with the action type it already has is one guarded edit.
+    await holdCommand(
+      [
+        "call-1",
+        "--reason",
+        "A, B or C?",
+        "--kind",
+        "captain",
+        "--action-type",
+        "interrupt",
+      ],
+      ctxFor(),
+    );
+    expect(edits().at(-1)).toEqual({
+      options_json: { ask: "A, B or C?", note: "A, B or C?" },
+      expected_lane: "needs_you",
+    });
+
+    // He answers between the read and the edit: the store refuses the edit,
+    // and a call already answered is refused before any write.
+    stub.beforeEdit = (row) => {
+      row.lane = "ready";
+      row.owner = "fleet";
+    };
+    await expect(
+      ctxFor().store.update("call-1", { actionType: "hands" }),
+    ).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: expect.stringContaining("lane_mismatch"),
+    });
+    stub.beforeEdit = undefined;
+    const posts = stub.requests.filter((r) => r.method === "POST").length;
+    await expect(
+      ctxFor().store.update("call-1", { actionType: "hands" }),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(stub.requests.filter((r) => r.method === "POST").length).toBe(posts);
+    expect(stub.rows.get("call-1")?.lane).toBe("ready");
+    expect(stub.rows.get("call-1")?.action_type).toBe("interrupt");
   });
 
   it("refuses an action type that names no live captain call", async () => {

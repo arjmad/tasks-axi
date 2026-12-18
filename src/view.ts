@@ -67,10 +67,12 @@ export function toRow(task: Task, opts: RowOptions): Record<string, unknown> {
 
 /**
  * The open captain call an in-flight task's claim waits on (fleet-tasks
- * `meta.claim.paused_on`), when its holder paused it. Only a slug-shaped id
- * is shown.
+ * `meta.claim.paused_on`), when its holder paused it and the lease is live.
+ * Only a slug-shaped id is shown.
  */
 export function pausedOn(task: Task): string | undefined {
+  // A lapsed lease reads as queued; its claim's old pause no longer holds.
+  if (task.state !== "in_flight") return undefined;
   const claim = task.meta?.claim as { paused_on?: unknown } | undefined;
   const on = claim?.paused_on;
   return typeof on === "string" && /^[A-Za-z0-9._-]{1,200}$/.test(on)
