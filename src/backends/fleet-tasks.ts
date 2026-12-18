@@ -21,6 +21,7 @@ import { PR_URL_EXPECTED } from "../pr-url.js";
 import type {
   Capabilities,
   CaptainAnswer,
+  ClaimMark,
   CloseEvidence,
   GetOptions,
   Store,
@@ -1677,8 +1678,8 @@ export class FleetTasksStore implements Store {
    * takes the mark off when the call leaves his lane, and refuses a target
    * that is not an open call in the claimed row's own home.
    */
-  async pause(id: string, on: string): Promise<Record<string, unknown>> {
-    return this.claimMark(id, "pause", { paused_on: on });
+  async pause(id: string, on: string): Promise<ClaimMark> {
+    return this.claimMark(id, "pause", { paused_on: on }, on);
   }
 
   /**
@@ -1686,22 +1687,25 @@ export class FleetTasksStore implements Store {
    * POST /api/tasks/:id/resume. A claim the server already resumed (the call
    * was answered) changes nothing.
    */
-  async resume(id: string): Promise<Record<string, unknown>> {
-    return this.claimMark(id, "resume", {});
+  async resume(id: string): Promise<ClaimMark> {
+    return this.claimMark(id, "resume", {}, null);
   }
 
   /**
    * A pause or resume of this session's own claim, named by the generation
    * `start` printed. The route's own receipt is the result, as with `renew`,
    * and the generation is never printed again. The store answers a repeat
-   * the same way and does not say whether the mark changed, so neither does
-   * the result: it is the claim as the call left it.
+   * the same way and does not say whether the mark changed, so `already`
+   * comes from one read just before the call: true when the claim already
+   * read that way. That read only feeds the signal, so a failed one never
+   * stops the call and leaves `already` false.
    */
   private async claimMark(
     id: string,
     action: "pause" | "resume",
     payload: Record<string, unknown>,
-  ): Promise<Record<string, unknown>> {
+    want: string | null,
+  ): Promise<ClaimMark> {
     if (!this.claimGeneration) {
       throw new AxiError(
         `${action} ${id} needs the claim generation start printed`,
@@ -1711,6 +1715,13 @@ export class FleetTasksStore implements Store {
         ],
       );
     }
+    let already = false;
+    try {
+      const before = (await this.show(id))?.claim;
+      already = Boolean(before) && (before?.paused_on ?? null) === want;
+    } catch {
+      // Only the no-op signal is lost; the store still judges the call.
+    }
     const body = await this.request<{ claim: FtClaim }>(
       "POST",
       this.taskPath(id, action),
@@ -1719,7 +1730,7 @@ export class FleetTasksStore implements Store {
     const claim: Record<string, unknown> = { ...body.claim };
     delete claim.generation;
     delete claim.session_ref;
-    return claim;
+    return { claim, already };
   }
 
   /**
