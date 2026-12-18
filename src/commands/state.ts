@@ -70,7 +70,7 @@ examples:
 
 export const PAUSE_HELP = `usage: tasks-axi pause <id> --on <call-id>
 Mark this session's own claim on an in-flight task as waiting on one of the
-captain's open calls (fleet-tasks; idempotent). The lease still runs, so keep renewing it.
+captain's open calls (fleet-tasks; a repeat succeeds the same way). The lease still runs, so keep renewing it.
 The store takes the mark off when the call is answered; \`resume\` takes it
 off sooner. Needs TASKS_AXI_FLEET_TASKS_CLAIM, the generation start printed.
 The call must be open and in the same home as the task.
@@ -82,8 +82,8 @@ examples:
 
 export const RESUME_HELP = `usage: tasks-axi resume <id>
 Take the pause off this session's own claim on an in-flight task
-(fleet-tasks; idempotent). Needs TASKS_AXI_FLEET_TASKS_CLAIM, the generation
-start printed.
+(fleet-tasks; a repeat, or a claim the store already resumed, succeeds the
+same way). Needs TASKS_AXI_FLEET_TASKS_CLAIM, the generation start printed.
 flags:
   --json   print the resumed claim (without its generation) as a JSON object
 examples:
@@ -265,21 +265,14 @@ export async function pauseCommand(
       store.capabilities().backend,
     );
   }
-  const { claim, already } = await store.pause(id, call);
+  // The store does not say whether the mark changed, so the line confirms
+  // the state the call left: it is true for a first pause and for a repeat.
+  const claim = await store.pause(id, call);
   return renderMutation({
     json,
-    confirm: already
-      ? `pause ${id} already paused on ${call}`
-      : `pause ${id} -> paused on ${call}`,
-    already,
-    jsonPayload: {
-      ok: true,
-      action: "pause",
-      ...(already ? { already: true } : {}),
-      id,
-      paused_on: call,
-      claim,
-    },
+    confirm: `pause ${id} -> paused on ${call}`,
+    already: false,
+    jsonPayload: { ok: true, action: "pause", id, paused_on: call, claim },
     suggestions: [],
   });
 }
@@ -304,18 +297,12 @@ export async function resumeCommand(
       store.capabilities().backend,
     );
   }
-  const { claim, already } = await store.resume(id);
+  const claim = await store.resume(id);
   return renderMutation({
     json,
-    confirm: already ? `resume ${id} already active` : `resume ${id} -> active`,
-    already,
-    jsonPayload: {
-      ok: true,
-      action: "resume",
-      ...(already ? { already: true } : {}),
-      id,
-      claim,
-    },
+    confirm: `resume ${id} -> active`,
+    already: false,
+    jsonPayload: { ok: true, action: "resume", id, claim },
     suggestions: [],
   });
 }

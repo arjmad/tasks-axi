@@ -1462,12 +1462,10 @@ describe("fleet-tasks writes", () => {
     );
     expect(out).toContain("ok: pause work-1 -> paused on call-1");
     expect(out).not.toContain("gen-1");
-    // One read (was it paused already?), then the pause, whose own receipt
-    // is the result.
+    // The pause's own receipt is the result: no other request is made.
     expect(
       stub.requests.slice(before).map((r) => [r.method, r.url, r.body]),
     ).toEqual([
-      ["GET", "/api/tasks/work-1", undefined],
       [
         "POST",
         "/api/tasks/work-1/pause",
@@ -1475,13 +1473,15 @@ describe("fleet-tasks writes", () => {
       ],
     ]);
     expect(stub.claims.get("work-1")?.paused_on).toBe("call-1");
-    // The same pause again changes nothing and says so.
-    const again = await pauseCommand(
-      ["work-1", "--on", "call-1"],
-      ctxFor({ claim: "gen-1" }),
-    );
-    expect(again).toContain("ok: pause work-1 already paused on call-1");
-    expect(again).toContain("already: true");
+    // The same pause again succeeds the same way, also while reads fail.
+    stub.failGets = true;
+    expect(
+      await pauseCommand(
+        ["work-1", "--on", "call-1"],
+        ctxFor({ claim: "gen-1" }),
+      ),
+    ).toContain("ok: pause work-1 -> paused on call-1");
+    stub.failGets = false;
 
     // A paused claim still renews: the lease runs while its holder waits.
     await renewCommand(["work-1"], ctxFor({ claim: "gen-1" }));
@@ -1516,16 +1516,12 @@ describe("fleet-tasks writes", () => {
     expect(stub.writes().at(-1)?.body).toEqual({ generation: "gen-1" });
     // An unpaused task's detail carries no paused_on line.
     expect(await showCommand(["work-1"], ctxFor())).not.toContain("paused_on");
-    expect(json.already).toBeUndefined();
-    // A second resume changes nothing and says so.
-    const second = await resumeCommand(["work-1"], ctxFor({ claim: "gen-1" }));
-    expect(second).toContain("ok: resume work-1 already active");
-    expect(second).toContain("already: true");
+    // A second resume succeeds the same way, also while reads fail.
+    stub.failGets = true;
     expect(
-      JSON.parse(
-        await resumeCommand(["work-1", "--json"], ctxFor({ claim: "gen-1" })),
-      ).already,
-    ).toBe(true);
+      await resumeCommand(["work-1"], ctxFor({ claim: "gen-1" })),
+    ).toContain("ok: resume work-1 -> active");
+    stub.failGets = false;
   });
 
   it("shows no pause on a claim whose lease lapsed", async () => {

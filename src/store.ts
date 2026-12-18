@@ -66,13 +66,6 @@ export interface Capabilities {
   actionTypes?: boolean;
 }
 
-/** A pause or resume of a claim: the claim without its generation. */
-export interface ClaimMark {
-  claim: Record<string, unknown>;
-  /** The claim already read this way, so the call changed nothing. */
-  already: boolean;
-}
-
 /** How a captain call's answer leaves the row. */
 export type CaptainAnswerAction = "close" | "release" | "defer";
 
@@ -191,11 +184,12 @@ export interface Store {
   renew?(id: string): Promise<Record<string, unknown>>;
   /**
    * Mark this session's own claim as waiting on the open captain call `on`
-   * (the lease still runs), or take that mark off. Absent on a backend that
-   * keeps no leases.
+   * (the lease still runs), or take that mark off, returning the claim as
+   * the call left it, without its generation. A repeat succeeds the same
+   * way. Absent on a backend that keeps no leases.
    */
-  pause?(id: string, on: string): Promise<ClaimMark>;
-  resume?(id: string): Promise<ClaimMark>;
+  pause?(id: string, on: string): Promise<Record<string, unknown>>;
+  resume?(id: string): Promise<Record<string, unknown>>;
   /**
    * False when a hold equal to the shown one is still not in place, because
    * the shown hold cannot tell (fleet-tasks: a deferred captain call whose
