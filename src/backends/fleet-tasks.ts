@@ -58,7 +58,9 @@ import { deriveLinks } from "./markdown-grammar.js";
  *
  * Writes use only the routes the API exposes: create, claim (start), done,
  * heartbeat (renew: extend this session's own lease, named by its claim
- * generation), release (in flight back to queued), add-dependency, the row
+ * generation), pause and resume (mark that claim as waiting on one of the
+ * captain's open calls, or take the mark off; the lease runs either way),
+ * release (in flight back to queued), add-dependency, the row
  * edit (POST /api/tasks/:id/edit) behind `update`, and the lane move behind `hold` and
  * `unhold`. The server's role decides which of them a token may use: the
  * edit and the lane move need a role above operator. A captain call's hold
@@ -147,6 +149,8 @@ interface FtClaim {
   claimed_by: string;
   generation?: string;
   lease_expires_at?: string;
+  /** The open captain call this claim's holder waits on, when paused. */
+  paused_on?: string | null;
   [key: string]: unknown;
 }
 
@@ -799,6 +803,7 @@ export class FleetTasksStore implements Store {
       updateMeta: META_EDITS,
       answers: true,
       evidenceCloses: true,
+      actionTypes: true,
     };
   }
 
@@ -1401,6 +1406,25 @@ export class FleetTasksStore implements Store {
         if (placement?.owner && row.owner !== placement.owner) {
           edit.owner = placement.owner;
         }
+        // A live captain call says what it asks of him. The lane move carries
+        // it when the row enters his lane; a row already there takes it as an
+        // edit, since no move is sent.
+        if (patch.actionType !== undefined) {
+          if (placement?.lane !== "needs_you") {
+            throw new AxiError(
+              "An action type belongs to a live captain call (an undated captain hold)",
+              "VALIDATION_ERROR",
+            );
+          }
+          if (move.lane !== row.lane) {
+            move.action_type = patch.actionType;
+          } else if (row.action_type !== patch.actionType) {
+            // Only a call still in his lane keeps an action type, so the
+            // store refuses the edit (409 lane_mismatch) if he answered it.
+            edit.action_type = patch.actionType;
+            edit.expected_lane = "needs_you";
+          }
+        }
         // An intake hold means nothing outside triage, nor a wait's outside
         // waiting, so the store refuses its reason (409 lane_mismatch) if the
         // row left since.
@@ -1621,6 +1645,56 @@ export class FleetTasksStore implements Store {
     // The heartbeat's own receipt is the result: a later read that failed
     // would report a renewed lease as not renewed. The caller already holds
     // the generation; it is printed only once, at start.
+    const claim: Record<string, unknown> = { ...body.claim };
+    delete claim.generation;
+    delete claim.session_ref;
+    return claim;
+  }
+
+  /**
+   * Mark this session's own claim as waiting on one of the captain's open
+   * calls through POST /api/tasks/:id/pause. The lease runs as before, so the
+   * holder keeps renewing it and a crashed one is still reaped. The server
+   * takes the mark off when the call leaves his lane, and refuses a target
+   * that is not an open call in the claimed row's own home.
+   */
+  async pause(id: string, on: string): Promise<Record<string, unknown>> {
+    return this.claimMark(id, "pause", { paused_on: on });
+  }
+
+  /**
+   * Take the pause off this session's own claim through
+   * POST /api/tasks/:id/resume. A claim the server already resumed (the call
+   * was answered) changes nothing.
+   */
+  async resume(id: string): Promise<Record<string, unknown>> {
+    return this.claimMark(id, "resume", {});
+  }
+
+  /**
+   * A pause or resume of this session's own claim, named by the generation
+   * `start` printed. The route's own receipt is the result, as with `renew`,
+   * and the generation is never printed again.
+   */
+  private async claimMark(
+    id: string,
+    action: "pause" | "resume",
+    payload: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    if (!this.claimGeneration) {
+      throw new AxiError(
+        `${action} ${id} needs the claim generation start printed`,
+        "VALIDATION_ERROR",
+        [
+          "Set TASKS_AXI_FLEET_TASKS_CLAIM to the generation from `tasks-axi start`",
+        ],
+      );
+    }
+    const body = await this.request<{ claim: FtClaim }>(
+      "POST",
+      this.taskPath(id, action),
+      { ...payload, generation: this.claimGeneration },
+    );
     const claim: Record<string, unknown> = { ...body.claim };
     delete claim.generation;
     delete claim.session_ref;

@@ -24,6 +24,14 @@ export const HOLD_KINDS = [
 ] as const;
 export type HoldKind = (typeof HOLD_KINDS)[number];
 
+/**
+ * What a live captain call asks of him (fleet-tasks `action_type`):
+ * `interrupt` cannot wait for his next look, `decision` is a choice he makes,
+ * `hands` is an errand only he can do.
+ */
+export const ACTION_TYPES = ["interrupt", "decision", "hands"] as const;
+export type ActionType = (typeof ACTION_TYPES)[number];
+
 export interface Hold {
   /** Human-readable reason for pausing dispatch. */
   reason: string;
@@ -130,6 +138,11 @@ export interface TaskPatch {
   addLinks?: TaskLink[];
   /** Set a structured hold, or clear it with null. */
   hold?: Hold | null;
+  /**
+   * What the live captain call this patch holds asks of him (`hold
+   * --action-type`), for a backend that records it (`actionTypes`).
+   */
+  actionType?: ActionType;
   priority?: number;
   meta?: Record<string, unknown>;
   /**

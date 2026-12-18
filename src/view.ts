@@ -31,6 +31,7 @@ export function toRow(task: Task, opts: RowOptions): Record<string, unknown> {
   const held = isHoldActive(task);
   const title = task.public_followup?.request.public_safe_summary ?? task.title;
   return {
+    paused_on: pausedOn(task) ?? "-",
     id: task.id,
     title: opts.full
       ? title
@@ -64,6 +65,19 @@ export function toRow(task: Task, opts: RowOptions): Record<string, unknown> {
   };
 }
 
+/**
+ * The open captain call an in-flight task's claim waits on (fleet-tasks
+ * `meta.claim.paused_on`), when its holder paused it. Only a slug-shaped id
+ * is shown.
+ */
+export function pausedOn(task: Task): string | undefined {
+  const claim = task.meta?.claim as { paused_on?: unknown } | undefined;
+  const on = claim?.paused_on;
+  return typeof on === "string" && /^[A-Za-z0-9._-]{1,200}$/.test(on)
+    ? on
+    : undefined;
+}
+
 export const LIST_DEFAULT: FieldDef[] = [
   field("id"),
   field("state"),
@@ -86,6 +100,7 @@ export const LIST_EXTRA_FIELDS: Record<string, FieldDef> = {
   hold_reason: field("hold_reason"),
   hold_until: field("hold_until"),
   links: field("links"),
+  paused_on: field("paused_on"),
   priority: field("priority"),
 };
 
@@ -109,6 +124,8 @@ const DETAIL_SCHEMA: FieldDef[] = [
   field("body"),
 ];
 
+const STATE_INDEX = 2;
+
 export function renderTaskList(
   label: string,
   tasks: Task[],
@@ -131,5 +148,12 @@ export function renderTaskDetail(
   truncationHint?: string,
 ): string {
   const row = toRow(task, { all, full, truncationHint });
-  return renderDetail("task", row, DETAIL_SCHEMA);
+  // A paused claim is shown beside the state it qualifies; an unpaused task's
+  // detail is unchanged.
+  const schema = pausedOn(task)
+    ? DETAIL_SCHEMA.flatMap((def, i) =>
+        i === STATE_INDEX ? [def, field("paused_on")] : [def],
+      )
+    : DETAIL_SCHEMA;
+  return renderDetail("task", row, schema);
 }

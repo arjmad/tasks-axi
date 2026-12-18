@@ -40,7 +40,8 @@ import type {
   TaskPatch,
   TransitionOpts,
 } from "../model.js";
-import { HOLD_KINDS } from "../model.js";
+import { ACTION_TYPES, HOLD_KINDS } from "../model.js";
+import type { ActionType } from "../model.js";
 import {
   PUBLIC_FOLLOWUP_KIND,
   clonePublicFollowup,
@@ -66,6 +67,27 @@ flags:
   --json   print the renewed claim (without its generation) as a JSON object
 examples:
   TASKS_AXI_FLEET_TASKS_CLAIM=<generation> tasks-axi renew fm-x --backend fleet-tasks`;
+
+export const PAUSE_HELP = `usage: tasks-axi pause <id> --on <call-id>
+Mark this session's own claim on an in-flight task as waiting on one of the
+captain's open calls (fleet-tasks). The lease still runs, so keep renewing it.
+The store takes the mark off when the call is answered; \`resume\` takes it
+off sooner. Needs TASKS_AXI_FLEET_TASKS_CLAIM, the generation start printed.
+The call must be open and in the same home as the task.
+flags:
+  --on <call-id>  the captain call the work waits on (required)
+  --json   print the paused claim (without its generation) as a JSON object
+examples:
+  TASKS_AXI_FLEET_TASKS_CLAIM=<generation> tasks-axi pause fm-x --on fm-x-call --backend fleet-tasks`;
+
+export const RESUME_HELP = `usage: tasks-axi resume <id>
+Take the pause off this session's own claim on an in-flight task
+(fleet-tasks; idempotent). Needs TASKS_AXI_FLEET_TASKS_CLAIM, the generation
+start printed.
+flags:
+  --json   print the resumed claim (without its generation) as a JSON object
+examples:
+  TASKS_AXI_FLEET_TASKS_CLAIM=<generation> tasks-axi resume fm-x --backend fleet-tasks`;
 
 export const DONE_HELP = `usage: tasks-axi done <id> [flags]
 aliases: close
@@ -106,6 +128,11 @@ flags:
   --reason "<text>"   required single-line reason; no parentheses
   --until YYYY-MM-DD  date gate; inactive on and after that date
   --kind captain|external|load|parked|future
+  --action-type interrupt|decision|hands
+                      what a live captain call asks of him (fleet-tasks; with
+                      --kind captain and no --until): interrupt cannot wait
+                      for his next look, decision is a choice he makes, hands
+                      is an errand only he can do; omitted, the store decides
   --json   print the resulting task as a JSON object
 examples:
   tasks-axi hold fm-x --reason "captain decision pending" --kind captain
@@ -206,6 +233,74 @@ export async function renewCommand(
     confirm: `renew ${id} -> lease${until}`,
     already: false,
     jsonPayload: { ok: true, action: "renew", id, claim },
+    suggestions: [],
+  });
+}
+
+export async function pauseCommand(
+  rawArgs: string[],
+  context?: TasksContext,
+): Promise<string> {
+  const { store } = requireCtx(context);
+  const args = [...rawArgs];
+  const json = takeBoolFlag(args, "--json");
+  const on = requireNonEmptySingleLineFlagValue("--on", takeFlag(args, "--on"));
+  const positionals = requirePositionals(args, 1, 1, PAUSE_HELP.split("\n")[0]);
+  const id = requireId(positionals[0], "id");
+  if (on === undefined) {
+    throw new AxiError("pause needs --on <call-id>", "VALIDATION_ERROR", [
+      PAUSE_HELP.split("\n")[0],
+    ]);
+  }
+  const call = requireId(on, "--on");
+  if (call === id) {
+    throw new AxiError(
+      "A task cannot pause on itself",
+      "VALIDATION_ERROR",
+    );
+  }
+  if (!store.pause) {
+    throw unsupported(
+      "pausing a claim (this backend keeps no leases)",
+      store.capabilities().backend,
+    );
+  }
+  const claim = await store.pause(id, call);
+  return renderMutation({
+    json,
+    confirm: `pause ${id} -> paused on ${call}`,
+    already: false,
+    jsonPayload: { ok: true, action: "pause", id, paused_on: call, claim },
+    suggestions: [],
+  });
+}
+
+export async function resumeCommand(
+  rawArgs: string[],
+  context?: TasksContext,
+): Promise<string> {
+  const { store } = requireCtx(context);
+  const args = [...rawArgs];
+  const json = takeBoolFlag(args, "--json");
+  const positionals = requirePositionals(
+    args,
+    1,
+    1,
+    RESUME_HELP.split("\n")[0],
+  );
+  const id = requireId(positionals[0], "id");
+  if (!store.resume) {
+    throw unsupported(
+      "resuming a claim (this backend keeps no leases)",
+      store.capabilities().backend,
+    );
+  }
+  const claim = await store.resume(id);
+  return renderMutation({
+    json,
+    confirm: `resume ${id} -> active`,
+    already: false,
+    jsonPayload: { ok: true, action: "resume", id, claim },
     suggestions: [],
   });
 }
@@ -413,6 +508,18 @@ function requireHoldReason(value: string | undefined): string {
   return checked.trim();
 }
 
+function parseActionType(value: string | undefined): ActionType | undefined {
+  const checked = requireNonEmptySingleLineFlagValue("--action-type", value);
+  if (checked === undefined) return undefined;
+  if (!(ACTION_TYPES as readonly string[]).includes(checked)) {
+    throw new AxiError(
+      `--action-type must be one of ${ACTION_TYPES.join(", ")}`,
+      "VALIDATION_ERROR",
+    );
+  }
+  return checked as ActionType;
+}
+
 function parseHoldKind(value: string | undefined): HoldKind | undefined {
   const checked = requireNonEmptySingleLineFlagValue("--kind", value);
   if (checked === undefined) return undefined;
@@ -563,8 +670,23 @@ export async function holdCommand(
   const reason = requireHoldReason(takeFlag(args, "--reason"));
   const until = parseDateFlag("--until", takeFlag(args, "--until"));
   const kind = parseHoldKind(takeFlag(args, "--kind"));
+  const actionType = parseActionType(takeFlag(args, "--action-type"));
   const positionals = requirePositionals(args, 1, 1, HOLD_HELP.split("\n")[0]);
   const id = requireId(positionals[0], "id");
+  if (actionType !== undefined) {
+    if (!store.capabilities().actionTypes) {
+      throw unsupported(
+        "--action-type (this backend keeps no action type on a captain call)",
+        store.capabilities().backend,
+      );
+    }
+    if (kind !== "captain" || until !== undefined) {
+      throw new AxiError(
+        "--action-type belongs to a live captain call: pass --kind captain and no --until",
+        "VALIDATION_ERROR",
+      );
+    }
+  }
 
   const current = await store.get(id);
   if (!current) throw notFound(id, { globals: context?.suggestionGlobals });
@@ -576,8 +698,16 @@ export async function holdCommand(
   };
   const already =
     sameHold(current.hold, hold) &&
-    (store.holdInPlace?.(current, hold) ?? true);
-  const task = already ? current : (await store.update(id, { hold })).task;
+    (store.holdInPlace?.(current, hold) ?? true) &&
+    (actionType === undefined || current.meta?.action_type === actionType);
+  const task = already
+    ? current
+    : (
+        await store.update(id, {
+          hold,
+          ...(actionType !== undefined ? { actionType } : {}),
+        })
+      ).task;
   const all = await listAfterWrite(store, task);
   return renderMutation({
     json,

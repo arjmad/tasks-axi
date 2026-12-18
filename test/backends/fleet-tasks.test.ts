@@ -32,7 +32,9 @@ import {
   blockCommand,
   doneCommand,
   holdCommand,
+  pauseCommand,
   renewCommand,
+  resumeCommand,
   mvCommand,
   READY_HELP,
   readyCommand,
@@ -61,6 +63,7 @@ interface StubRow {
   domain: string;
   wake_at: string | null;
   waiting_on?: string | null;
+  action_type?: string | null;
   options_json: Record<string, unknown> | null;
   proof_json: Record<string, unknown> | null;
   created_at: string;
@@ -87,6 +90,8 @@ interface StubClaim {
   claimed_by: string;
   generation: string;
   lease_expires_at: string;
+  /** The open call the holder waits on (apps/tasks' `paused_on`). */
+  paused_on?: string | null;
 }
 
 interface Recorded {
@@ -378,7 +383,12 @@ class StubFleetTasks {
         if (key in edit)
           (row as unknown as Record<string, unknown>)[key] = edit[key];
       }
-      for (const key of ["due_at", "batch_tag", "asked_person"]) {
+      for (const key of [
+        "due_at",
+        "batch_tag",
+        "asked_person",
+        "action_type",
+      ]) {
         if (key in edit)
           (row as unknown as Record<string, unknown>)[key] = edit[key];
       }
@@ -420,6 +430,7 @@ class StubFleetTasks {
         captain_decision: input.decision,
         captain_words: input.captain_words,
       };
+      this.unpause(row.id);
       return send(200, { task: row });
     }
     if (action === "evidence-close") {
@@ -517,7 +528,18 @@ class StubFleetTasks {
           return fail(400, "waiting_on_required", "waiting_on required");
         if (input.wake_at) row.wake_at = String(input.wake_at);
       }
-      if (lane === "needs_you") row.owner = "arjun";
+      if (lane === "needs_you") {
+        row.owner = "arjun";
+        // Apps' default (lifecycle.js): the writer's action_type, else the
+        // row's own, else a decision.
+        row.action_type = String(
+          input.action_type ?? row.action_type ?? "decision",
+        );
+      }
+      // Apps resumes every claim paused on a call that leaves his lane.
+      if (row.lane === "needs_you" && lane !== "needs_you") {
+        this.unpause(row.id);
+      }
       // Apps clears its wake_lane stamp when a row reaches ready.
       if (
         lane === "ready" &&
@@ -606,6 +628,47 @@ class StubFleetTasks {
       // Like apps/tasks, the heartbeat answers with the whole claim row.
       return send(200, { claim: { ...claim, session_ref: "s-1" } });
     }
+    if (action === "pause" || action === "resume") {
+      // Apps' assertClaimHolder and assertPauseTarget (lifecycle.js).
+      const claim = this.claims.get(row.id);
+      if (!claim)
+        return fail(409, "not_claimed", `task ${row.id} has no active claim`);
+      if (Date.parse(claim.lease_expires_at) <= NOW) {
+        return fail(409, "lease_expired", "claim lease has expired");
+      }
+      if (input.generation !== claim.generation) {
+        return fail(
+          409,
+          "claim_generation_mismatch",
+          "claim generation does not match",
+        );
+      }
+      if (action === "pause") {
+        const target = this.rows.get(String(input.paused_on ?? ""));
+        if (!target) return fail(404, "not_found", "pause target not found");
+        if (target.id === row.id) {
+          return fail(400, "self_pause", "a task cannot pause on itself");
+        }
+        if (target.lane !== "needs_you") {
+          return fail(
+            409,
+            "not_needs_you",
+            `task ${target.id} is in ${target.lane}; a claim pauses only on an open needs_you row`,
+          );
+        }
+        if ((target.home ?? null) !== (row.home ?? null)) {
+          return fail(
+            409,
+            "home_mismatch",
+            `task ${target.id} belongs to another home`,
+          );
+        }
+        claim.paused_on = target.id;
+      } else {
+        claim.paused_on = null;
+      }
+      return send(200, { claim: { ...claim, session_ref: "s-1" } });
+    }
     if (action === "release") {
       const claim = this.claims.get(row.id);
       if (!claim)
@@ -660,6 +723,13 @@ class StubFleetTasks {
     };
     this.claims.set(id, claim);
     return claim;
+  }
+
+  /** Take the pause off every claim that waits on `callId`. */
+  private unpause(callId: string): void {
+    for (const claim of this.claims.values()) {
+      if (claim.paused_on === callId) claim.paused_on = null;
+    }
   }
 
   /** Every write but a row edit (POST /:id/edit), which tests read apart. */
@@ -1379,6 +1449,137 @@ describe("fleet-tasks writes", () => {
       code: "CONFLICT",
       message: expect.stringContaining("lease_expired"),
     });
+  });
+
+  it("pauses this session's own claim on an open call, and resumes it", async () => {
+    stub.row({ id: "work-1", lane: "ready" });
+    stub.row({ id: "call-1", lane: "needs_you", kind: "captain" });
+    await startCommand(["work-1"], ctxFor());
+    const before = stub.requests.length;
+    const out = await pauseCommand(
+      ["work-1", "--on", "call-1"],
+      ctxFor({ claim: "gen-1" }),
+    );
+    expect(out).toContain("ok: pause work-1 -> paused on call-1");
+    expect(out).not.toContain("gen-1");
+    // The pause's own receipt is the result: no other request is made.
+    expect(
+      stub.requests.slice(before).map((r) => [r.method, r.url, r.body]),
+    ).toEqual([
+      [
+        "POST",
+        "/api/tasks/work-1/pause",
+        { paused_on: "call-1", generation: "gen-1" },
+      ],
+    ]);
+    expect(stub.claims.get("work-1")?.paused_on).toBe("call-1");
+
+    // A paused claim still renews: the lease runs while its holder waits.
+    await renewCommand(["work-1"], ctxFor({ claim: "gen-1" }));
+    expect(stub.claims.get("work-1")?.paused_on).toBe("call-1");
+
+    // The paused state shows wherever the claim does.
+    const shown = await showCommand(["work-1"], ctxFor());
+    expect(shown).toContain("state: in_flight");
+    expect(shown).toContain("paused_on: call-1");
+    const shownJson = JSON.parse(
+      await showCommand(["work-1", "--json"], ctxFor()),
+    );
+    expect(shownJson.task.meta.claim.paused_on).toBe("call-1");
+    const listed = await listCommand(
+      ["--state", "in_flight", "--fields", "paused_on"],
+      ctxFor(),
+    );
+    expect(listed).toContain("paused_on");
+    expect(listed).toContain("call-1");
+
+    const json = JSON.parse(
+      await resumeCommand(["work-1", "--json"], ctxFor({ claim: "gen-1" })),
+    );
+    expect(json).toMatchObject({
+      ok: true,
+      action: "resume",
+      id: "work-1",
+      claim: { claimed_by: "tester", paused_on: null },
+    });
+    expect(json.claim.generation).toBeUndefined();
+    expect(json.claim.session_ref).toBeUndefined();
+    expect(stub.writes().at(-1)?.body).toEqual({ generation: "gen-1" });
+    // An unpaused task's detail carries no paused_on line.
+    expect(await showCommand(["work-1"], ctxFor())).not.toContain("paused_on");
+    // A second resume changes nothing and still succeeds.
+    expect(
+      await resumeCommand(["work-1"], ctxFor({ claim: "gen-1" })),
+    ).toContain("ok: resume work-1 -> active");
+  });
+
+  it("refuses a pause or resume the store would not take", async () => {
+    stub.row({ id: "work-1", lane: "ready" });
+    stub.row({ id: "call-1", lane: "needs_you", kind: "captain" });
+    stub.row({ id: "queued-1", lane: "ready" });
+    stub.row({
+      id: "far-call",
+      lane: "needs_you",
+      kind: "captain",
+      home: "mate-1",
+    });
+    await startCommand(["work-1"], ctxFor());
+    const writes = stub.writes().length;
+    // No generation, no call, or the task itself: refused before any request.
+    await expect(
+      pauseCommand(["work-1", "--on", "call-1"], ctxFor()),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    await expect(resumeCommand(["work-1"], ctxFor())).rejects.toMatchObject({
+      code: "VALIDATION_ERROR",
+    });
+    await expect(
+      pauseCommand(["work-1"], ctxFor({ claim: "gen-1" })),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    await expect(
+      pauseCommand(["work-1", "--on", "work-1"], ctxFor({ claim: "gen-1" })),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    expect(stub.writes().length).toBe(writes);
+    // The store refuses a stale generation, and a target that is not an open
+    // call in the claimed row's own home.
+    await expect(
+      pauseCommand(["work-1", "--on", "call-1"], ctxFor({ claim: "gen-old" })),
+    ).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: expect.stringContaining("claim_generation_mismatch"),
+    });
+    await expect(
+      pauseCommand(["work-1", "--on", "queued-1"], ctxFor({ claim: "gen-1" })),
+    ).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: expect.stringContaining("not_needs_you"),
+    });
+    await expect(
+      pauseCommand(["work-1", "--on", "far-call"], ctxFor({ claim: "gen-1" })),
+    ).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: expect.stringContaining("home_mismatch"),
+    });
+    expect(stub.claims.get("work-1")?.paused_on ?? null).toBeNull();
+  });
+
+  it("shows a claim the store resumed when the call was answered", async () => {
+    stub.role = "superuser";
+    stub.row({ id: "work-1", lane: "ready" });
+    stub.row({ id: "call-1", lane: "needs_you", kind: "captain" });
+    await startCommand(["work-1"], ctxFor());
+    await pauseCommand(
+      ["work-1", "--on", "call-1"],
+      ctxFor({ claim: "gen-1" }),
+    );
+    const words = join(mkdtempSync(join(tmpdir(), "pause-")), "words");
+    writeFileSync(words, "go with A\n");
+    await answerCommand(
+      ["call-1", "--words-file", words, "--decision", "A"],
+      ctxFor(),
+    );
+    const shown = JSON.parse(await showCommand(["work-1", "--json"], ctxFor()));
+    expect(shown.task.state).toBe("in_flight");
+    expect(shown.task.meta.claim.paused_on).toBeNull();
   });
 
   it("keeps the generation when the server fails right after the claim", async () => {
@@ -2269,6 +2470,116 @@ describe("fleet-tasks edits and holds", () => {
     expect((await ctxFor().store.get("call-1"))?.hold?.reason).toBe(
       "new reason",
     );
+  });
+
+  it("sends a captain hold's action type with the move into his lane", async () => {
+    stub.role = "superuser";
+    stub.row({ id: "c-1", lane: "ready" });
+    stub.row({ id: "c-2", lane: "ready" });
+    const out = JSON.parse(
+      await holdCommand(
+        [
+          "c-1",
+          "--reason",
+          "sign the form",
+          "--kind",
+          "captain",
+          "--action-type",
+          "hands",
+          "--json",
+        ],
+        ctxFor(),
+      ),
+    );
+    expect(out.task.meta.action_type).toBe("hands");
+    // Omitted, the request names none and the store decides.
+    await holdCommand(
+      ["c-2", "--reason", "A or B?", "--kind", "captain"],
+      ctxFor(),
+    );
+    expect(stub.writes().map((r) => [r.url, r.body])).toEqual([
+      [
+        "/api/tasks/c-1/lane",
+        {
+          lane: "needs_you",
+          expected_lane: "ready",
+          reason: "sign the form",
+          action_type: "hands",
+        },
+      ],
+      [
+        "/api/tasks/c-2/lane",
+        { lane: "needs_you", expected_lane: "ready", reason: "A or B?" },
+      ],
+    ]);
+    expect(stub.rows.get("c-2")?.action_type).toBe("decision");
+    // The same hold again is a no-op; a new action type on the live call is
+    // an edit, since the row does not move.
+    const requests = stub.requests.filter((r) => r.method === "POST").length;
+    const again = JSON.parse(
+      await holdCommand(
+        [
+          "c-1",
+          "--reason",
+          "sign the form",
+          "--kind",
+          "captain",
+          "--action-type",
+          "hands",
+          "--json",
+        ],
+        ctxFor(),
+      ),
+    );
+    expect(again.already).toBe(true);
+    expect(stub.requests.filter((r) => r.method === "POST").length).toBe(
+      requests,
+    );
+    await holdCommand(
+      [
+        "c-2",
+        "--reason",
+        "A or B?",
+        "--kind",
+        "captain",
+        "--action-type",
+        "interrupt",
+      ],
+      ctxFor(),
+    );
+    expect(
+      stub.requests
+        .filter((r) => r.method === "POST" && r.url === "/api/tasks/c-2/edit")
+        .at(-1)?.body,
+    ).toEqual({ action_type: "interrupt", expected_lane: "needs_you" });
+    expect(stub.rows.get("c-2")?.action_type).toBe("interrupt");
+    expect(stub.writes().length).toBe(2);
+  });
+
+  it("refuses an action type that names no live captain call", async () => {
+    stub.role = "superuser";
+    stub.row({ id: "c-1", lane: "ready" });
+    for (const args of [
+      ["c-1", "--reason", "x", "--kind", "captain", "--action-type", "soon"],
+      ["c-1", "--reason", "x", "--kind", "parked", "--action-type", "hands"],
+      ["c-1", "--reason", "x", "--action-type", "hands"],
+      [
+        "c-1",
+        "--reason",
+        "x",
+        "--kind",
+        "captain",
+        "--until",
+        "2026-12-20",
+        "--action-type",
+        "hands",
+      ],
+    ]) {
+      await expect(holdCommand(args, ctxFor())).rejects.toMatchObject({
+        code: "VALIDATION_ERROR",
+      });
+    }
+    expect(stub.requests.filter((r) => r.method === "POST").length).toBe(0);
   });
 
   it("refuses to hold a row in flight", async () => {

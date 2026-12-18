@@ -6,9 +6,11 @@ import {
   doneCommand,
   holdCommand,
   mvCommand,
+  pauseCommand,
   readyCommand,
   renewCommand,
   reopenCommand,
+  resumeCommand,
   startCommand,
   unblockCommand,
   unholdCommand,
@@ -53,6 +55,45 @@ describe("state commands", () => {
           message: expect.stringContaining("renewing a claim lease"),
         },
       );
+      expect(b.read()).toBe(before);
+    } finally {
+      b.cleanup();
+    }
+  });
+
+  it("refuses pause, resume and an action type on markdown before any write", async () => {
+    const b = makeBacklog();
+    try {
+      const before = b.read();
+      await expect(
+        pauseCommand(["cert-cleanup", "--on", "some-call"], b.ctx),
+      ).rejects.toMatchObject({
+        code: "UNSUPPORTED",
+        message: expect.stringContaining("pausing a claim"),
+      });
+      await expect(
+        resumeCommand(["cert-cleanup"], b.ctx),
+      ).rejects.toMatchObject({
+        code: "UNSUPPORTED",
+        message: expect.stringContaining("resuming a claim"),
+      });
+      await expect(
+        holdCommand(
+          [
+            "cert-cleanup",
+            "--reason",
+            "his call",
+            "--kind",
+            "captain",
+            "--action-type",
+            "hands",
+          ],
+          b.ctx,
+        ),
+      ).rejects.toMatchObject({
+        code: "UNSUPPORTED",
+        message: expect.stringContaining("--action-type"),
+      });
       expect(b.read()).toBe(before);
     } finally {
       b.cleanup();

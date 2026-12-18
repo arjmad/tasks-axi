@@ -59,6 +59,11 @@ export interface Capabilities {
    * with `done`.
    */
   evidenceCloses: boolean;
+  /**
+   * Does a live captain call carry what it asks of him (`hold --kind captain
+   * --action-type`)? A backend without it refuses the flag.
+   */
+  actionTypes?: boolean;
 }
 
 /** How a captain call's answer leaves the row. */
@@ -177,6 +182,13 @@ export interface Store {
    * claim without its generation. Absent elsewhere.
    */
   renew?(id: string): Promise<Record<string, unknown>>;
+  /**
+   * Mark this session's own claim as waiting on the open captain call `on`
+   * (the lease still runs), or take that mark off, returning the claim
+   * without its generation. Absent on a backend that keeps no leases.
+   */
+  pause?(id: string, on: string): Promise<Record<string, unknown>>;
+  resume?(id: string): Promise<Record<string, unknown>>;
   /**
    * False when a hold equal to the shown one is still not in place, because
    * the shown hold cannot tell (fleet-tasks: a deferred captain call whose
