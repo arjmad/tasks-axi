@@ -13,6 +13,12 @@ tasks-axi makes a tiny structured change to a human-readable backlog at near-zer
 It edits a hand-editable `backlog.md` in place with a byte-exact round-trip, so the markdown stays the source of truth while long task bodies never bloat a `list`.
 It borrows the dependency-graph and ready-query model from [beads](https://github.com/gastownhall/beads), adds structured dispatch holds, and keeps the house style from its `*-axi` siblings - token-efficient TOON output, contextual next-step suggestions, idempotent mutations, and structured errors.
 
+> **This is a fork of [kunchenguid/tasks-axi](https://github.com/kunchenguid/tasks-axi).**
+> It adds the [fleet-tasks backend](#the-fleet-tasks-backend) and the commands `answer`, `evidence-close` and `renew`.
+> The `npx` and `npm` commands below install upstream, which has none of these.
+> To install the fork, pass the tarball of its newest `fleet-tasks-v*` [release](https://github.com/arjmad/tasks-axi/releases) to `npm install -g`, after you read its notes for the server it needs.
+> The badges and the [Contributing](#contributing) section describe upstream. No CI runs here, so run `pnpm build`, `pnpm test` and `pnpm lint` locally before you open a pull request.
+
 ## Why
 
 Every backlog mutation today regenerates markdown through the model, which is expensive output tokens and risks dropped, duplicated, or reordered items.
